@@ -771,7 +771,7 @@ function _ofertaComboSeSoBaixista(projeto: string, p: { telefone?: string; nome?
     if (!telefone) return;
     try { if (db.prepare(`SELECT 1 FROM fila_envio WHERE para=? AND fluxo_chave=? LIMIT 1`).get(telefone, _OFERTA_COMBO_CHAVE)) return; } catch { /* */ }
     const _txt = '🎸 {nome}, uma condição rápida e exclusiva pra você que acabou de garantir o *Método Baixista Pró*:\n\nVocê já tem as *20 frases prontas*. Agora, só aqui, leve o *Kit Completo* pra aplicar elas em qualquer louvor:\n\n🎵 *200 cifras simplificadas* (100 Clássicos do Gospel + 100 da Harpa Cristã)\n🥁 Os *11 ritmos e grooves* mais usados em 99% dos louvores\n\nOs dois juntos por *R$ 29* (em vez de R$ 194).\n👉 ' + _OFERTA_COMBO_CKT + '\n\nÉ uma oferta só pra quem acabou de entrar. 🙌';
-    enfileirarFluxo(projeto as Projeto, telefone, [{ tipo: 'texto', texto: _txt, delaySegundos: 600 }], p.nome, { chamarPeloNome: true, nomeFallback: '' }, 'Baixo', _OFERTA_COMBO_CHAVE);
+    enfileirarFluxo(projeto as Projeto, telefone, [{ tipo: 'texto', texto: _txt, delaySegundos: 600, janela: { de: '08:00', ate: '22:00' } }], p.nome, { chamarPeloNome: true, nomeFallback: '' }, 'Baixo', _OFERTA_COMBO_CHAVE);
   } catch { /* best-effort: nunca quebra a entrega padrão */ }
 }
 
