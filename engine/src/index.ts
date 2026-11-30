@@ -4414,6 +4414,7 @@ app.post('/webhook/payment/:provider', async (req, res) => {
       }
     } catch { /* painel-trafego best-effort: nunca quebra a entrega */ }
     if (categoria === 'aprovado') { try { _acMatricularPorVenda(p); } catch { /* academy best-effort */ } }
+    if (categoria === 'aprovado') { try { for (const _itMat of _itensPagamento(provider, b)) { const _mnMat = String((_itMat && _itMat.produtoNome) || ''); if (_mnMat && _mnMat.toLowerCase() !== String(p.produtoNome || '').toLowerCase()) { _acMatricularPorVenda({ produtoId: _itMat.produtoId, produtoNome: _itMat.produtoNome, email: p.email, nome: p.nome }); } } } catch { /* [+combo-bump-matricula 30/11] matricula os bumps tambem; best-effort */ } }
     if (categoria === 'aprovado') { try { _acAcessoNaVenda(p, b, provider); } catch { /* acesso-academy best-effort: nunca quebra a entrega */ } }
     if (categoria === 'aprovado') { try { _ckWebhookPaid(p); } catch { /* checkout-proprio best-effort: nunca quebra a entrega */ } }
     // [email-entrega] e-mail automatico na compra (POR PRODUTO). INERTE ate pub_kv 'email_entrega_ativo'='1' e so com template casado.
@@ -17069,6 +17070,8 @@ const _ACESSO_ACADEMY_MSG: any[] = [
   { match: /baixista\s*pr/i, curso: '42825fe8-0b6a-464a-b7c7-1b98048571ff', produto_nome: 'Método Baixista Pró',
     projeto: 'baixo', instancia: 'Baixo', emoji: '🎸',
     video: 'https://motor.melodiaseriffs.com.br/media/academy/tutorial-baixista-pro.mp4' },
+  { match: /11\s*ritmos/i, curso: '1e963d39-12bd-4215-b4cc-fde3692c82eb', produto_nome: 'Guia Express de Ritmos e Grooves',
+    projeto: 'baixo', instancia: 'Baixo', emoji: '🥁' },
   // extensivel: 1 linha por produto low-ticket que tenha curso na Academia + mensagem/video prontos.
 ];
 const _acAcessoMsgTexto = (m: any, nome: string, email: string, link: string): string =>
