@@ -749,32 +749,6 @@ function _entregarVol2DoPedido(projeto: string, p: { telefone?: string; nome?: s
   } catch { /* best-effort: nunca quebra a entrega padrão */ }
 }
 
-// [+oferta-combo-baixista 30/11] (add-only) Oferta do Kit Completo (R$29) 10min apos a compra do Baixista Pro,
-// SO pra quem comprou SO o Baixista Pro (nenhum order bump no pedido). Dedup por fluxo_chave+telefone.
-const _OFERTA_COMBO_CHAVE = 'oferta-combo-baixista';
-const _OFERTA_COMBO_CKT = 'https://lastlink.com/p/C9569E3D7/checkout-payment/';
-function _ofertaComboSeSoBaixista(projeto: string, p: { telefone?: string; nome?: string; email?: string; produtoId?: string; produtoNome?: string }, provider: string, b: any): void {
-  try {
-    if (projeto !== 'baixo') return;
-    if (!/baixista\s*pr/i.test(String(p.produtoNome || ''))) return;
-    let temBump = false;
-    try {
-      for (const it of _itensPagamento(provider, b)) {
-        const n = String(it.produtoNome || '').toLowerCase();
-        if (!n || /baixista\s*pr/.test(n)) continue;
-        if (n.indexOf('200 cifras') >= 0 || n.indexOf('11 ritmos') >= 0 || n.indexOf('ritmos e groove') >= 0 || n.indexOf('combo') >= 0) { temBump = true; break; }
-      }
-    } catch { /* */ }
-    if (temBump) return;
-    let telefone = String(p.telefone || '').replace(/\D/g, '');
-    if (!telefone && p.email) { try { const r = db.prepare(`SELECT telefone FROM contatos WHERE projeto='baixo' AND lower(email)=lower(?) AND telefone IS NOT NULL AND telefone<>'' ORDER BY criado_em DESC LIMIT 1`).get(String(p.email)) as any; if (r && r.telefone) telefone = String(r.telefone).replace(/\D/g, ''); } catch { /* */ } }
-    if (!telefone) return;
-    try { if (db.prepare(`SELECT 1 FROM fila_envio WHERE para=? AND fluxo_chave=? LIMIT 1`).get(telefone, _OFERTA_COMBO_CHAVE)) return; } catch { /* */ }
-    const _txt = '🎸 {nome}, uma condição rápida e exclusiva pra você que acabou de garantir o *Método Baixista Pró*:\n\nVocê já tem as *20 frases prontas*. Agora, só aqui, leve o *Kit Completo* pra aplicar elas em qualquer louvor:\n\n🎵 *200 cifras simplificadas* (100 Clássicos do Gospel + 100 da Harpa Cristã)\n🥁 Os *11 ritmos e grooves* mais usados em 99% dos louvores\n\nOs dois juntos por *R$ 29* (em vez de R$ 194).\n👉 ' + _OFERTA_COMBO_CKT + '\n\nÉ uma oferta só pra quem acabou de entrar. 🙌';
-    enfileirarFluxo(projeto as Projeto, telefone, [{ tipo: 'texto', texto: _txt, delaySegundos: 600, janela: { de: '08:00', ate: '22:00' } }], p.nome, { chamarPeloNome: true, nomeFallback: '' }, 'Baixo', _OFERTA_COMBO_CHAVE);
-  } catch { /* best-effort: nunca quebra a entrega padrão */ }
-}
-
 // ===================== [+combo-baixo 29/10] Fluxo do botão WhatsApp "Combo de Cifras" do Baixo =====================
 // Clone do fluxo do Dedilhados, pro Baixo (Pack do Baixista Iniciante). A FRASE-GATILHO no WhatsApp do Baixo ->
 // aplica tag -> dispara vídeo/áudio + oferta -> e PARA na hora se a pessoa RESPONDER (cancela pendentes + handoff
@@ -1046,6 +1020,20 @@ function _linkMagicoPorTelefone(para: any): string {
     if (!tok) { tok = _acToken(); db.prepare(`UPDATE academy_matriculas SET token_login=? WHERE id=?`).run(tok, al.id); }
     return (_AREA_URL || '') + '/area/entrar/' + tok;
   } catch { return (_AREA_URL || '') + '/area/login'; }
+}
+// [wa-valido 30/11] numero BR normalizado valido = 55 + DDD + 8/9 digitos (12 ou 13 digitos).
+function _waTelValido(tel: string): boolean { const t = String(tel||'').replace(/\D/g,''); return t.length === 12 || t.length === 13; }
+// [wa-existe 30/11] checa no Evolution se o numero tem WhatsApp. true/false; null = nao deu pra checar (falha-aberto).
+async function _waNumeroExiste(projeto: Projeto, tel: string): Promise<boolean|null> {
+  try {
+    const inst = numeroConectado(projeto)?.instancia; if (!inst) return null;
+    const num = String(tel||'').replace(/\D/g,''); if (!_waTelValido(num)) return false;
+    const r: any = await evo(`/chat/whatsappNumbers/${inst}`, 'POST', { numbers: [num] });
+    const arr = Array.isArray(r) ? r : (r && Array.isArray(r.data) ? r.data : (r && Array.isArray(r.numbers) ? r.numbers : null));
+    if (!arr || !arr.length) return null;
+    const hit = arr.find((x:any)=> String((x&&(x.number||x.jid))||'').replace(/\D/g,'').slice(-11) === num.slice(-11)) || arr[0];
+    return !!(hit && (hit.exists === true || hit.exists === 'true'));
+  } catch { return null; }
 }
 async function enviarTexto(projeto: Projeto, para: string, texto: string, instancia?: string) {
   if (texto && texto.indexOf('{link_magico}') >= 0) texto = texto.replace(/\{link_magico\}/g, _linkMagicoPorTelefone(para));
@@ -4440,7 +4428,6 @@ app.post('/webhook/payment/:provider', async (req, res) => {
       }
     } catch { /* painel-trafego best-effort: nunca quebra a entrega */ }
     if (categoria === 'aprovado') { try { _acMatricularPorVenda(p); } catch { /* academy best-effort */ } }
-    if (categoria === 'aprovado') { try { for (const _itMat of _itensPagamento(provider, b)) { const _mnMat = String((_itMat && _itMat.produtoNome) || ''); if (_mnMat && _mnMat.toLowerCase() !== String(p.produtoNome || '').toLowerCase()) { _acMatricularPorVenda({ produtoId: _itMat.produtoId, produtoNome: _itMat.produtoNome, email: p.email, nome: p.nome }); } } } catch { /* [+combo-bump-matricula 30/11] matricula os bumps tambem; best-effort */ } }
     if (categoria === 'aprovado') { try { _acAcessoNaVenda(p, b, provider); } catch { /* acesso-academy best-effort: nunca quebra a entrega */ } }
     if (categoria === 'aprovado') { try { _ckWebhookPaid(p); } catch { /* checkout-proprio best-effort: nunca quebra a entrega */ } }
     // [email-entrega] e-mail automatico na compra (POR PRODUTO). INERTE ate pub_kv 'email_entrega_ativo'='1' e so com template casado.
@@ -4462,7 +4449,6 @@ app.post('/webhook/payment/:provider', async (req, res) => {
         try { for (const tg of _produtoTags(p.produtoId, p.produtoNome)) aplicarTag(projeto, cid, tg); } catch { /* best-effort */ }
         if (provider !== 'pagarme') await dispararEntrega(projeto, p.telefone, p.nome, p.produtoId, p.produtoNome).catch(() => {}); // [+ck-no-entrega-legada 16/11] checkout proprio entrega sozinho (msg nova + link magico); nao dispara a entrega antiga (Cademi)
         try { _entregarVol2DoPedido(projeto, p, provider, b); } catch { /* vol2 best-effort */ }
-        try { _ofertaComboSeSoBaixista(projeto, p, provider, b); } catch { /* [+oferta-combo-baixista 30/11] best-effort */ }
         // [+vendas-recuperacao 29/10] se essa venda veio de quem estava em recuperação, registra com a origem (whatsapp/checkout).
         try { _registrarVendaRecuperacao(provider, p, projeto); } catch { /* best-effort: nunca quebra a entrega */ }
         // [order-bump 06/11] entrega TODO produto pago do pedido (principal + bumps), INDEPENDENTE do motor2.
@@ -5193,10 +5179,26 @@ async function _execTool(projeto: string, conversa: any, nomeFerr: string, args:
     }
     if (nomeFerr === 'salvar_whatsapp') {
       const tel = String(args.telefone || '').replace(/\D/g, '');
+      // [wa-valido 30/11] >>> novo: normaliza, valida formato e checa se tem WhatsApp antes de salvar
+      {
+        const _norm = _normalizarTelBR(tel);
+        if (!_waTelValido(_norm)) return { ok: false, erro: 'whatsapp_incompleto', instrucao: 'O numero veio incompleto. Peca o WhatsApp COM DDD (ex: 11 91234-5678) e chame salvar_whatsapp de novo.' };
+        const _ex = await _waNumeroExiste(projeto, _norm);
+        if (_ex === false) return { ok: false, erro: 'whatsapp_nao_existe', instrucao: 'Esse numero nao tem WhatsApp. Confirme com a pessoa o WhatsApp certo (com DDD) e chame salvar_whatsapp de novo.' };
+        if (conversa.contato_id) db.prepare(`UPDATE contatos SET telefone=? WHERE id=?`).run(_norm, conversa.contato_id);
+        return { ok: true, telefone: _norm, validado: _ex === true };
+      }
+      // <<< fim novo (linhas abaixo mantidas por seguranca, mas inalcancadas)
       if (conversa.contato_id && tel) db.prepare(`UPDATE contatos SET telefone=? WHERE id=?`).run(tel, conversa.contato_id);
       return { ok: true, telefone: tel };
     }
     if (nomeFerr === 'marcar_agendamento') {
+      // [wa-obrigatorio 30/11] exige WhatsApp valido salvo ANTES de marcar (senao a confirmacao/lembretes nao chegam)
+      {
+        const _ctT = conversa.contato_id ? (db.prepare(`SELECT telefone FROM contatos WHERE id=?`).get(conversa.contato_id) as any) : null;
+        const _telJa = _normalizarTelBR((_ctT && _ctT.telefone) || conversa.telefone || '');
+        if (!_waTelValido(_telJa)) return { ok: false, erro: 'sem_whatsapp', instrucao: 'Antes de marcar, PECA o WhatsApp da pessoa (com DDD) pra enviar a confirmacao e o link da sala, e salve com salvar_whatsapp. So marque depois que o WhatsApp estiver salvo e validado.' };
+      }
       // [fuso-agenda 27/11] normaliza pro instante canonico em UTC ("Z"): aceita iso em -03:00 ou em "Z"; eventos.inicio segue SEMPRE em "Z" (sem ripple em gcal/lembretes/dedup antigos).
       const _inicioRaw = String(args.inicio_iso || '');
       const _inicioMs = _inicioRaw ? new Date(_inicioRaw).getTime() : NaN;
@@ -5229,6 +5231,16 @@ async function _execTool(projeto: string, conversa: any, nomeFerr: string, args:
       } else if (pubFlag('gcal_ativo') === '1') { _gcalIaAviso = 'fonte_ia_desligada'; }
       // [lembretes-sessao] cria os lembretes configurados deste evento (best-effort, não quebra a marcação)
       try { _criarLembretesSessao(projeto, id, inicio, fim, conversa.contato_id || null, _telBruto, _inst, String(args.nome || ''), seed.sala || ''); } catch { /* best-effort */ }
+      // [confirmacao-wa 30/11] manda a confirmacao + link da sala no WhatsApp na HORA que marca (nao so os lembretes)
+      try {
+        if (_waTelValido(_wa)) {
+          const _nomeC = _primeiroNomeBonito(String(args.nome || '')) || '';
+          const _diaC = _fmtDiaBR(inicio); const _horaC = _horaMinSP(new Date(inicio));
+          const _oiC = _nomeC ? ('Oi ' + _nomeC + '! ') : 'Oi! ';
+          const _txtC = _oiC + 'Sua sessao de ' + projeto + ' com o Professor Ezequias esta confirmada pra ' + _diaC + ' as ' + _horaC + '.' + (seed.sala ? (' O link da sala e: ' + seed.sala) : '') + '\n\nQualquer coisa, e so me chamar por aqui. Te espero la!';
+          enviarTexto(projeto as any, _wa, _txtC, _inst || undefined).catch(()=>{});
+        }
+      } catch { /* best-effort: confirmacao nao quebra a marcacao */ }
       // [agente-off-apos-marcar 26/10] uma vez MARCADO, o agente para de atender esse lead (não transfere, não continua); só os lembretes seguem. status!='ativo' já bloqueia no topo de processarMensagemAgente. A confirmação desta marcação ainda sai (o guard só roda no início do turno).
       try { db.prepare(`UPDATE agente_conversas SET status='agendado', atualizado_em=? WHERE id=?`).run(agora(), conversa.id); } catch { /* best-effort */ }
       return { ok: true, id, inicio, fim, sala: seed.sala || '', sala_instrucao: seed.sala ? ('IMPORTANTE: envie este link da sala fixa pro aluno na confirmacao, exatamente assim: ' + seed.sala + ' . Ignore qualquer outro link de meet que apareca.') : '', googleEventId: _gcalIaId, avisoGoogle: _gcalIaAviso };
@@ -5399,6 +5411,18 @@ app.get('/agente/conversas', (req, res) => {
   res.json({ ok: true, conversas: db.prepare(`SELECT id,projeto,telefone,status,atualizado_em FROM agente_conversas WHERE projeto=? ORDER BY atualizado_em DESC LIMIT 200`).all(projeto) });
 });
 app.post('/agente/conversa/reativar', (req, res) => { db.prepare(`UPDATE agente_conversas SET status='ativo', atualizado_em=? WHERE id=?`).run(agora(), String((req.body || {}).id || '')); res.json({ ok: true }); });
+app.get('/agente/conversa', (req, res) => {
+  try {
+    const id = String(req.query.id || '');
+    const tel = String(req.query.telefone || '');
+    let row: any = null;
+    if (id) row = db.prepare(`SELECT * FROM agente_conversas WHERE id=?`).get(id);
+    if (!row && tel) row = db.prepare(`SELECT * FROM agente_conversas WHERE telefone=? ORDER BY atualizado_em DESC LIMIT 1`).get(tel);
+    if (!row) return res.json({ ok: false, erro: 'nao_encontrado' });
+    let hist: any = []; try { hist = JSON.parse(row.historico || '[]'); } catch { hist = []; }
+    res.json({ ok: true, conversa: { id: row.id, projeto: row.projeto, telefone: row.telefone, status: row.status, atualizado_em: row.atualizado_em, contato_id: row.contato_id }, historico: hist });
+  } catch (e: any) { res.json({ ok: false, erro: String(e && e.message || e) }); }
+});
 app.post('/agentes/habilitar', (req, res) => {
   const b = req.body || {};
   if (!(CONFIG as any).agentesHabilitados) (CONFIG as any).agentesHabilitados = {};
@@ -17097,8 +17121,6 @@ const _ACESSO_ACADEMY_MSG: any[] = [
   { match: /baixista\s*pr/i, curso: '42825fe8-0b6a-464a-b7c7-1b98048571ff', produto_nome: 'Método Baixista Pró',
     projeto: 'baixo', instancia: 'Baixo', emoji: '🎸',
     video: 'https://motor.melodiaseriffs.com.br/media/academy/tutorial-baixista-pro.mp4' },
-  { match: /11\s*ritmos/i, curso: '1e963d39-12bd-4215-b4cc-fde3692c82eb', produto_nome: 'Guia Express de Ritmos e Grooves',
-    projeto: 'baixo', instancia: 'Baixo', emoji: '🥁' },
   // extensivel: 1 linha por produto low-ticket que tenha curso na Academia + mensagem/video prontos.
 ];
 const _acAcessoMsgTexto = (m: any, nome: string, email: string, link: string): string =>
