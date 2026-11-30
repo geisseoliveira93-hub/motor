@@ -5690,6 +5690,24 @@ app.post('/atendimento/responder', async (req, res) => {
   } catch (e: any) { res.json({ ok: false, erro: String((e && e.message) || e) }); }
 });
 
+// [dm-manual-wa 30/11] Envia um WhatsApp MANUAL pro lead (numero avulso) com validacao de numero. dryRun so checa existencia.
+app.post('/atendimento/dm-manual-wa', async (req, res) => {
+  try {
+    const b = req.body || {};
+    const projeto = String(b.projeto || '');
+    const texto = String(b.texto || '').trim();
+    const numero = _normalizarTelBR(String(b.numero || b.telefone || ''));
+    const dry = !!b.dryRun;
+    if (!PROJETOS.includes(projeto as any)) return res.json({ ok: false, erro: 'projeto_invalido' });
+    if (!_waTelValido(numero)) return res.json({ ok: false, erro: 'numero_invalido', instrucao: 'Informe o numero com DDD (ex: 11 91234-5678).' });
+    if (!dry && !texto) return res.json({ ok: false, erro: 'texto_obrigatorio' });
+    const existe = await _waNumeroExiste(projeto as any, numero);
+    if (existe === false) return res.json({ ok: false, erro: 'numero_nao_existe', instrucao: 'Esse numero nao tem WhatsApp.' });
+    if (dry) return res.json({ ok: true, dryRun: true, existe: existe === true });
+    try { await enviarTexto(projeto as any, numero, texto); } catch (e: any) { return res.json({ ok: false, erro: 'falha_envio: ' + String((e && e.message) || e) }); }
+    return res.json({ ok: true, enviado: true, numero });
+  } catch (e: any) { res.json({ ok: false, erro: String((e && e.message) || e) }); }
+});
 // [+atendimento-responder-midia 13/11] ADITIVO: envia ARQUIVO/IMAGEM/VIDEO/AUDIO na Central (1-1).
 // Espelho do /atendimento/responder, mas via enviarMidia. Aceita url http direto OU caminho do OneDrive (od/caminho) -> resolve com _odBaixarPub.
 app.post('/atendimento/responder-midia', async (req, res) => {
