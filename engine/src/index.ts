@@ -16199,6 +16199,82 @@ app.post('/baixista-pro/convidar', (req: any, res: any) => {
   } catch (e) { _ndErr(res, e); }
 });
 
+// [+oferta-combo-backfill 01/12] Oferta do Kit Completo R$29 pra quem comprou o Baixista Pro em NOV+hoje e NAO pegou nenhum bump (cifras/ritmos/combo).
+// GET /baixista-pro/oferta-combo = PREVIA (contagens + amostra). POST {confirmar:true,limite?} = ENVIA (enfileirarFluxo, dedup). NUNCA manda pra quem ja tem cifras/ritmos.
+try { db.exec(`CREATE TABLE IF NOT EXISTS bx_oferta_combo_enviado (telefone TEXT PRIMARY KEY, nome TEXT, enviado_em TEXT)`); } catch { /* existe */ }
+const _OC_DESDE = '2026-11-01';
+function _ocTemCifraRitmo(nome: string): boolean {
+  const n = String(nome || '').toLowerCase();
+  if (!n) return false;
+  if (/baixista\s*pr/.test(n)) return false; // o principal NAO conta
+  return /200\s*cifras|cifras|11\s*ritmos|ritmos e groove|guia express|kit completo|combo/.test(n);
+}
+// Chaves (telefone last-10 E email) que JA compraram cifras/ritmos/combo (qualquer pedido/periodo) -> exclusao dura.
+function _ocChavesComBump(): { tels: Set<string>; emails: Set<string> } {
+  const tels = new Set<string>(); const emails = new Set<string>();
+  try {
+    const rows = db.prepare(`SELECT raw_json FROM webhook_pagamento_log WHERE provider='lastlink' ORDER BY criado_em DESC LIMIT 5000`).all() as any[];
+    for (const r of rows) {
+      let b: any = null; try { b = JSON.parse(r.raw_json); } catch { continue; }
+      let itens: any[] = []; try { itens = _itensPagamento('lastlink', b); } catch { /* */ }
+      if (!itens.some((i) => _ocTemCifraRitmo(i.produtoNome))) continue;
+      let p: any = {}; try { p = normalizaPagamento('lastlink', b); } catch { /* */ }
+      const em = String(p.email || '').trim().toLowerCase();
+      const tel = String(p.telefone || '').replace(/\D/g, '').slice(-10);
+      if (em) emails.add(em);
+      if (tel && tel.length >= 8) tels.add(tel);
+    }
+  } catch { /* best-effort */ }
+  return { tels, emails };
+}
+// Compradores do Baixista Pro em NOV+hoje (com telefone), 1 por contato, com email p/ cruzar bump.
+function _ocCompradores(): any[] {
+  const rows = db.prepare(`SELECT c.nome nome, c.telefone telefone, c.email email, MIN(t.criado_em) criado_em FROM transacoes t JOIN contatos c ON c.id=t.contato_id WHERE t.projeto='baixo' AND lower(IFNULL(t.produto,'')) LIKE '%baixista pr%' AND (lower(IFNULL(t.status,'')) IN ('liquidada','pago','aprovado','approved','paid') OR lower(IFNULL(t.status,'')) LIKE '%provad%') AND IFNULL(c.telefone,'') <> '' AND t.criado_em >= ? GROUP BY c.id ORDER BY MIN(t.criado_em) ASC`).all(_OC_DESDE) as any[];
+  const vistos: any = {}; const out: any[] = [];
+  for (const r of rows) { const d = String(r.telefone || '').replace(/\D/g, ''); const k = d.slice(-10); if (!k || k.length < 8) continue; if (vistos[k]) continue; vistos[k] = 1; out.push({ nome: r.nome || '', telefone: d, k, email: String(r.email || '').trim().toLowerCase() }); }
+  return out;
+}
+function _ocElegiveis(): any[] {
+  const bump = _ocChavesComBump();
+  return _ocCompradores().filter((r: any) => {
+    if (bump.tels.has(r.k)) return false;                       // ja comprou cifras/ritmos (por telefone)
+    if (r.email && bump.emails.has(r.email)) return false;      // ... ou por email
+    try { if (db.prepare(`SELECT 1 FROM fila_envio WHERE para=? AND fluxo_chave='oferta-combo-baixista' LIMIT 1`).get(r.telefone)) return false; } catch { /* */ } // ja na fila da oferta (live)
+    try { if (db.prepare(`SELECT 1 FROM bx_oferta_combo_enviado WHERE telefone=? LIMIT 1`).get(r.telefone)) return false; } catch { /* */ } // ja ofertado por este backfill
+    return true;
+  });
+}
+function _ocTxt(): string {
+  return '🎸 {nome}, uma condição especial pra você que já é aluno do *Método Baixista Pró*:\n\nVocê já tem as *20 frases prontas*. Pra aplicar elas em qualquer louvor, dá pra completar com o *Kit Completo*:\n\n🎵 *200 cifras simplificadas* (100 Clássicos do Gospel + 100 da Harpa Cristã)\n🥁 Os *11 ritmos e grooves* mais usados em 99% dos louvores\n\nOs dois juntos por *R$ 29* (em vez de R$ 194).\n👉 https://lastlink.com/p/C9569E3D7/checkout-payment/\n\nÉ uma condição só pra quem já é aluno. Qualquer dúvida, é só me chamar aqui. 🙌';
+}
+app.get('/baixista-pro/oferta-combo', (_req: any, res: any) => {
+  try {
+    const comp = _ocCompradores();
+    const bump = _ocChavesComBump();
+    const comBump = comp.filter((r: any) => bump.tels.has(r.k) || (r.email && bump.emails.has(r.email))).length;
+    const eleg = _ocElegiveis();
+    _ndOk(res, { desde: _OC_DESDE, compradores_baixista: comp.length, ja_tem_cifras_ritmos: comBump, elegiveis: eleg.length, amostra: eleg.slice(0, 15).map((r: any) => ({ nome: r.nome, telefone: r.telefone })) });
+  } catch (e) { _ndErr(res, e); }
+});
+app.post('/baixista-pro/oferta-combo', (req: any, res: any) => {
+  try {
+    const b = req.body || {};
+    const eleg = _ocElegiveis();
+    if (b.confirmar !== true) { _ndOk(res, { previa: true, elegiveis: eleg.length, amostra: eleg.slice(0, 15).map((r: any) => ({ nome: r.nome, telefone: r.telefone })) }); return; }
+    const limite = Number(b.limite) > 0 ? Number(b.limite) : eleg.length;
+    const lista = eleg.slice(0, limite);
+    let enviados = 0, erros = 0;
+    for (const r of lista) {
+      try {
+        enfileirarFluxo('baixo' as any, r.telefone, [{ tipo: 'texto', texto: _ocTxt(), delaySegundos: 0, janela: { de: '08:00', ate: '20:00' } } as any], r.nome || '', { chamarPeloNome: true, nomeFallback: '' }, 'Baixo', 'oferta-combo-baixista');
+        db.prepare(`INSERT OR IGNORE INTO bx_oferta_combo_enviado(telefone,nome,enviado_em) VALUES(?,?,?)`).run(r.telefone, r.nome || '', agora());
+        enviados++;
+      } catch (e) { erros++; }
+    }
+    _ndOk(res, { enviados, erros, restantes: _ocElegiveis().length });
+  } catch (e) { _ndErr(res, e); }
+});
+
 // admin: criar/matricular aluno (e conceder acesso opcional)
 app.post('/academy/matricular', (req: any, res: any) => {
   try {
