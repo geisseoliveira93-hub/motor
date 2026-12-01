@@ -15628,6 +15628,14 @@ async function _hotmartRecupES(telefone: string, nome: string): Promise<void> {
     const ja: any = db.prepare(`SELECT 1 FROM hotmart_recup WHERE telefone=? AND criado_em > ?`).get(tel, new Date(Date.now() - 86400000).toISOString());
     if (ja) return; // dedup 24h
     db.prepare(`INSERT INTO hotmart_recup(telefone,criado_em) VALUES(?,?)`).run(tel, agora());
+    // [+recup-es-delay-3h 01/12 Ezequias] ADD-ONLY: NAO envia na hora. Enfileira 1 WhatsApp (ES) com 3h de atraso (delaySegundos 10800),
+    //   marcado com fluxo_chave 'hotmart-recup-es' p/ poder CANCELAR se a compra for APROVADA nesse meio tempo (guard no /webhook/hotmart aprovado).
+    //   Resolve o bug de 26/11: OXXO/pix/boleto geram evento PENDENTE antes do APROVADO; com atraso de 3h nao cobramos quem esta indo pagar. Offer parcelado aprovado.
+    try {
+      const _msgRecupEsDelay = 'Hola 👋 Vi que empezaste tu compra del Método Bajista Pro pero no se completó. Si tuviste algún problema con el pago, puedo ayudarte a terminarla aquí 👇 https://pay.hotmart.com/K108463130P?off=o7ftoj5t (Si ya pagaste, por ejemplo en OXXO, ignora este mensaje 🙂)';
+      enfileirarFluxo('baixo' as any, tel, [{ tipo: 'texto', delaySegundos: 10800, texto: _msgRecupEsDelay }], '', undefined, 'Baixo', 'hotmart-recup-es');
+    } catch { /* best-effort */ }
+    return; // [+recup-es-delay-3h] mensagem agendada p/ 3h; o bloco abaixo (envio imediato antigo) fica INERTE como historico (add-only — nao apagar)
     const pn = (String(nome || '').split(' ')[0] || '').trim();
     const ola = pn ? ('Hola ' + pn + '!') : 'Hola!';
     const link = 'https://baixo.melodiaseriffs.com.br/p/bajista-pro';
@@ -15681,6 +15689,8 @@ app.post('/webhook/hotmart', async (req: any, res: any) => {
       if (telefone) { const pnM = (nome.split(' ')[0] || '').trim(); const olaM = pnM ? ('Hola ' + pnM + '!') : 'Hola!'; const msgM = olaM + ' Gracias por tu compra del *Mapa de la Palabra* 🙌 Tu material ya esta en camino a tu correo (' + email + '). Si no lo ves, revisa spam/promociones. Cualquier duda, escribeme por aqui. Que Dios te bendiga! 📖'; try { await enviarTexto('teclado' as any, telefone, msgM, 'Teclado-suporte'); } catch { /* */ } }
       return res.json({ ok: true, entregue_mapa: true, email });
     }
+    // [+recup-es-delay-3h 01/12] GUARD: compra do Bajista APROVADA -> CANCELA a recuperacao ES pendente (nao cobrar quem ja pagou). Roda mesmo em webhook duplicado. Add-only.
+    try { if (telefone) db.prepare(`UPDATE fila_envio SET status='cancelado' WHERE para=? AND fluxo_chave='hotmart-recup-es' AND status='pendente'`).run(telefone); } catch { /* best-effort */ }
     const dd: any = db.prepare(`INSERT OR IGNORE INTO hotmart_entregue(pedido,email,criado_em) VALUES(?,?,?)`).run(pedido, email, agora());
     if (!dd.changes) return res.json({ ok: true, duplicado: true });
     _hotmartRegistraVenda(pedido, projRastreio, produtoNome, _valorC);
@@ -15701,6 +15711,8 @@ app.post('/webhook/hotmart', async (req: any, res: any) => {
     return res.json({ ok: true, entregue: true, email });
   } catch (e: any) { try { return res.json({ ok: true, erro: String((e && e.message) || e) }); } catch { return; } }
 });
+// [+recup-es-delay-3h 01/12] liga/desliga a recuperacao ES (religada com atraso de 3h + guard). POST {on:true|false}. Protegido pela x-api-key.
+app.post('/hotmart/recup-es/flag', (req: any, res: any) => { try { const b = req.body || {}; const on = (b.on === true || b.on === '1' || b.on === 1 || b.on === 'on' || b.on === 'true'); setPubFlag('hotmart_recup_es_ativo', on ? '1' : '0'); res.json({ ok: true, ativo: pubFlag('hotmart_recup_es_ativo', '0') === '1' }); } catch (e: any) { res.json({ ok: false, erro: String((e && e.message) || e) }); } });
 app.post('/academy/aluno/magiclink', (req: any, res: any) => {
   try { const b = req.body || {}; let al = db.prepare(`SELECT token_login FROM academy_matriculas WHERE id=?`).get(b.id) as any; let tok = al && al.token_login; if (!tok) { tok = _acToken(); db.prepare(`UPDATE academy_matriculas SET token_login=? WHERE id=?`).run(tok, b.id); } _ndOk(res, { link: _AREA_URL + '/area/entrar/' + tok }); } catch (e) { _ndErr(res, e); }
 });
