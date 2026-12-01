@@ -1094,6 +1094,31 @@ function _wbrInscrito(telefone: string, projeto?: string): boolean {
     return !!r;
   } catch { return false; }
 }
+// [+oferta-combo-baixista 30/11 restaurado 01/12] (add-only) Oferta do Kit Completo (R$29) 10min apos a compra do Baixista Pro,
+// SO pra quem comprou SO o Baixista Pro (nenhum order bump no pedido). Dedup por fluxo_chave+telefone.
+const _OFERTA_COMBO_CHAVE = 'oferta-combo-baixista';
+const _OFERTA_COMBO_CKT = 'https://lastlink.com/p/C9569E3D7/checkout-payment/';
+function _ofertaComboSeSoBaixista(projeto: string, p: { telefone?: string; nome?: string; email?: string; produtoId?: string; produtoNome?: string }, provider: string, b: any): void {
+  try {
+    if (projeto !== 'baixo') return;
+    if (!/baixista\s*pr/i.test(String(p.produtoNome || ''))) return;
+    let temBump = false;
+    try {
+      for (const it of _itensPagamento(provider, b)) {
+        const n = String(it.produtoNome || '').toLowerCase();
+        if (!n || /baixista\s*pr/.test(n)) continue;
+        if (n.indexOf('200 cifras') >= 0 || n.indexOf('11 ritmos') >= 0 || n.indexOf('ritmos e groove') >= 0 || n.indexOf('combo') >= 0) { temBump = true; break; }
+      }
+    } catch { /* */ }
+    if (temBump) return;
+    let telefone = String(p.telefone || '').replace(/\D/g, '');
+    if (!telefone && p.email) { try { const r = db.prepare(`SELECT telefone FROM contatos WHERE projeto='baixo' AND lower(email)=lower(?) AND telefone IS NOT NULL AND telefone<>'' ORDER BY criado_em DESC LIMIT 1`).get(String(p.email)) as any; if (r && r.telefone) telefone = String(r.telefone).replace(/\D/g, ''); } catch { /* */ } }
+    if (!telefone) return;
+    try { if (db.prepare(`SELECT 1 FROM fila_envio WHERE para=? AND fluxo_chave=? LIMIT 1`).get(telefone, _OFERTA_COMBO_CHAVE)) return; } catch { /* */ }
+    const _txt = '🎸 {nome}, uma condição rápida e exclusiva pra você que acabou de garantir o *Método Baixista Pró*:\n\nVocê já tem as *20 frases prontas*. Agora, só aqui, leve o *Kit Completo* pra aplicar elas em qualquer louvor:\n\n🎵 *200 cifras simplificadas* (100 Clássicos do Gospel + 100 da Harpa Cristã)\n🥁 Os *11 ritmos e grooves* mais usados em 99% dos louvores\n\nOs dois juntos por *R$ 29* (em vez de R$ 194).\n👉 ' + _OFERTA_COMBO_CKT + '\n\nÉ uma oferta só pra quem acabou de entrar. 🙌';
+    enfileirarFluxo(projeto as Projeto, telefone, [{ tipo: 'texto', texto: _txt, delaySegundos: 600, janela: { de: '08:00', ate: '22:00' } }], p.nome, { chamarPeloNome: true, nomeFallback: '' }, 'Baixo', _OFERTA_COMBO_CHAVE);
+  } catch { /* best-effort: nunca quebra a entrega padrão */ }
+}
 function enfileirarFluxo(projeto: Projeto, para: string, passos: FluxoPasso[], nome?: string, opts?: OpcoesNome, instancia?: string, chave?: string) {
   // [num-escolha] instancia opcional: grava o número de envio na fila; o tickFila respeita.
   // [entrega-janela/acompanhamento] grava também janela_de/ate (janela de horário) + fluxo_chave/passo (p/ Campanhas ativas).
@@ -4429,6 +4454,7 @@ app.post('/webhook/payment/:provider', async (req, res) => {
     } catch { /* painel-trafego best-effort: nunca quebra a entrega */ }
     if (categoria === 'aprovado') { try { _acMatricularPorVenda(p); } catch { /* academy best-effort */ } }
     if (categoria === 'aprovado') { try { _acAcessoNaVenda(p, b, provider); } catch { /* acesso-academy best-effort: nunca quebra a entrega */ } }
+    if (categoria === 'aprovado') { try { for (const _itMat of _itensPagamento(provider, b)) { const _mnMat = String((_itMat && _itMat.produtoNome) || ''); if (_mnMat && _mnMat.toLowerCase() !== String(p.produtoNome || '').toLowerCase()) { _acMatricularPorVenda({ produtoId: _itMat.produtoId, produtoNome: _itMat.produtoNome, email: p.email, nome: p.nome }); } } } catch { /* [+combo-bump-matricula 30/11 restaurado 01/12] matricula os bumps tambem (ex.: Guia Express de Ritmos no kit); best-effort */ } }
     if (categoria === 'aprovado') { try { _ckWebhookPaid(p); } catch { /* checkout-proprio best-effort: nunca quebra a entrega */ } }
     // [email-entrega] e-mail automatico na compra (POR PRODUTO). INERTE ate pub_kv 'email_entrega_ativo'='1' e so com template casado.
     if (categoria === 'aprovado' && pubFlag('email_entrega_ativo','0')==='1') { try { await _emailEntregaCompra(projeto, p.email, p.nome, p.produtoId, p.produtoNome); } catch { /* email-entrega best-effort: nunca quebra a entrega */ } }
@@ -4449,6 +4475,7 @@ app.post('/webhook/payment/:provider', async (req, res) => {
         try { for (const tg of _produtoTags(p.produtoId, p.produtoNome)) aplicarTag(projeto, cid, tg); } catch { /* best-effort */ }
         if (provider !== 'pagarme') await dispararEntrega(projeto, p.telefone, p.nome, p.produtoId, p.produtoNome).catch(() => {}); // [+ck-no-entrega-legada 16/11] checkout proprio entrega sozinho (msg nova + link magico); nao dispara a entrega antiga (Cademi)
         try { _entregarVol2DoPedido(projeto, p, provider, b); } catch { /* vol2 best-effort */ }
+        try { _ofertaComboSeSoBaixista(projeto, p, provider, b); } catch { /* [+oferta-combo-baixista 30/11 restaurado 01/12] best-effort */ }
         // [+vendas-recuperacao 29/10] se essa venda veio de quem estava em recuperação, registra com a origem (whatsapp/checkout).
         try { _registrarVendaRecuperacao(provider, p, projeto); } catch { /* best-effort: nunca quebra a entrega */ }
         // [order-bump 06/11] entrega TODO produto pago do pedido (principal + bumps), INDEPENDENTE do motor2.
