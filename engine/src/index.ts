@@ -4311,6 +4311,114 @@ let vslTrackHook: ((projeto: string, eventName: string, dados: { email?: string 
 // [+hotmart-capi 15/11] Purchase direto num projeto/pixel (Bajista/Mapa via track_config), fora do roteador por instrumento. Preenchido no bloco CAPI no boot.
 let capiPurchaseIsolado: ((projeto: string, dados: { email?: string | null; telefone?: string | null; valorCentavos?: number | null; produto?: string | null; eventId?: string | null; externalId?: string | null; fbclid?: string | null }) => Promise<void>) | null = null;
 
+// ============ [+vendas-reais 01/12 Ezequias] ADD-ONLY ============
+// Painel conta o VALOR REAL do carrinho (principal + order bump) e 1 venda por PEDIDO (sem contagem
+// dobrada das pernas do webhook). NAO toca transacoes/entrega/CAPI (tudo best-effort/try-catch).
+// LastLink: soma itens x tabela de preco. Espanhol/Hotmart: US$ liquido x cambio do dia (ja liquido).
+try { db.exec(`CREATE TABLE IF NOT EXISTS vendas_reais (ordem_chave TEXT PRIMARY KEY, provider TEXT, bucket TEXT, produto TEXT, valor REAL, moeda TEXT, criado_local TEXT, criado_em TEXT, atualizado_em TEXT)`); } catch { /* existe */ }
+const _PRECO_ITEM_BAIXO: { match: string; preco: number }[] = [
+  { match: 'combo completo', preco: 29 },   // bump 2-em-1 (checar ANTES dos individuais)
+  { match: '200 cifras', preco: 19 },       // ebook 200 cifras (bump)
+  { match: 'ritmos e groove', preco: 12 },  // Guia Express 11 ritmos (bump)
+  { match: 'baixista', preco: 37 },         // principal Metodo Baixista Pro
+];
+function _precoItemBaixo(nome: string): number {
+  const n = String(nome || '').toLowerCase();
+  for (const e of _PRECO_ITEM_BAIXO) { if (n.includes(e.match)) return e.preco; }
+  return 0;
+}
+async function _cambioUsdBrl(): Promise<number> {
+  try {
+    const hoje = _dataBrasilia();
+    const cache = pubFlag('cambio_usd_brl_cache', '');
+    if (cache) { try { const c = JSON.parse(cache); if (c && c.d === hoje && Number(c.v) > 0) return Number(c.v); } catch { /* */ } }
+    const r = await fetch('https://economia.awesomeapi.com.br/last/USD-BRL');
+    const j: any = await r.json();
+    const v = Number((j && j.USDBRL && j.USDBRL.bid) || 0);
+    if (v > 0) { try { setPubFlag('cambio_usd_brl_cache', JSON.stringify({ d: hoje, v })); } catch { /* */ } return v; }
+  } catch { /* best-effort */ }
+  return Number(pubFlag('cambio_usd_brl_fallback', '5.30')) || 5.30;
+}
+function _vendaRealUpsertLastlink(ordem_chave: string, bucket: string, produto: string, valor: number, localDay: string): void {
+  try {
+    db.prepare(`INSERT INTO vendas_reais(ordem_chave,provider,bucket,produto,valor,moeda,criado_local,criado_em,atualizado_em)
+      VALUES(?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(ordem_chave) DO UPDATE SET
+        valor=MAX(vendas_reais.valor, excluded.valor),
+        produto=CASE WHEN excluded.valor > vendas_reais.valor THEN excluded.produto ELSE vendas_reais.produto END,
+        atualizado_em=excluded.atualizado_em`)
+      .run(ordem_chave, 'lastlink', bucket, produto, valor, 'BRL', localDay, agora(), agora());
+  } catch { /* best-effort */ }
+}
+function _registrarVendaRealLastlink(b: any, p: any): void {
+  try {
+    if (classificaPagamento('lastlink', p.status) !== 'aprovado') return;
+    const ident = String(p.email || p.telefone || p.pedido || '').toLowerCase(); if (!ident) return;
+    let total = 0;
+    try { for (const it of _itensPagamento('lastlink', b)) total += _precoItemBaixo(it.produtoNome); } catch { /* */ }
+    if (total <= 0) total = _precoItemBaixo(p.produtoNome || '');
+    if (total <= 0) return;
+    const bucket = _recProdutoBucket(p.produtoNome || '');
+    const dia = _dataBrasilia();
+    _vendaRealUpsertLastlink('lastlink|' + bucket + '|' + dia + '|' + ident, bucket, p.produtoNome || '', total, dia);
+  } catch { /* best-effort */ }
+}
+async function _registrarVendaRealHotmartES(pedido: string, email: string, telefone: string, produto: string): Promise<void> {
+  try {
+    const ident = String(email || telefone || pedido || '').toLowerCase(); if (!ident) return;
+    const usd = Number(pubFlag('hotmart_es_usd_liquido', '6.83')) || 6.83;
+    const cam = await _cambioUsdBrl();
+    const valor = usd * cam;
+    const dia = _dataBrasilia();
+    db.prepare(`INSERT INTO vendas_reais(ordem_chave,provider,bucket,produto,valor,moeda,criado_local,criado_em,atualizado_em)
+      VALUES(?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(ordem_chave) DO UPDATE SET valor=excluded.valor, produto=excluded.produto, atualizado_em=excluded.atualizado_em`)
+      .run('hotmart|Baixista Pró Espanhol|' + dia + '|' + ident, 'hotmart', 'Baixista Pró Espanhol', produto || 'Baixista Pró Espanhol', valor, 'BRL', dia, agora(), agora());
+  } catch { /* best-effort */ }
+}
+function _vendasReaisBackfill(): void {
+  try {
+    const n = (db.prepare(`SELECT COUNT(*) n FROM vendas_reais`).get() as any)?.n || 0;
+    if (n > 0) return;
+    const camFb = Number(pubFlag('cambio_usd_brl_fallback', '5.30')) || 5.30;
+    const usdEs = Number(pubFlag('hotmart_es_usd_liquido', '6.83')) || 6.83;
+    const rows = db.prepare(`SELECT provider, raw_json, criado_em FROM webhook_pagamento_log WHERE provider IN ('lastlink','hotmart') ORDER BY criado_em ASC`).all() as any[];
+    for (const row of rows) {
+      let b: any = null; try { b = JSON.parse(row.raw_json); } catch { continue; }
+      let dia = ''; try { dia = new Date(new Date(row.criado_em).getTime() - 3 * 3600000).toISOString().slice(0, 10); } catch { dia = String(row.criado_em || '').slice(0, 10); }
+      if (row.provider === 'lastlink') {
+        const p = normalizaPagamento('lastlink', b);
+        if (classificaPagamento('lastlink', p.status) !== 'aprovado') continue;
+        const ident = String(p.email || p.telefone || p.pedido || '').toLowerCase(); if (!ident) continue;
+        let total = 0; try { for (const it of _itensPagamento('lastlink', b)) total += _precoItemBaixo(it.produtoNome); } catch { /* */ }
+        if (total <= 0) total = _precoItemBaixo(p.produtoNome || '');
+        if (total <= 0) continue;
+        const bucket = _recProdutoBucket(p.produtoNome || '');
+        _vendaRealUpsertLastlink('lastlink|' + bucket + '|' + dia + '|' + ident, bucket, p.produtoNome || '', total, dia);
+      } else {
+        const d: any = b.data || b;
+        const st = String((d.purchase && d.purchase.status) || b.status || '').toUpperCase();
+        if (!(st === 'APPROVED' || st === 'COMPLETE' || st === 'APPROVED_PAYMENT')) continue;
+        const buyer: any = d.buyer || d.contact || {};
+        const prodN = String((d.product && (d.product.name || d.product.nome)) || 'Bajista').trim();
+        if (/mapa de la|vive la palabra|palabra|biblia/i.test(prodN)) continue;
+        const email = String(buyer.email || '').trim().toLowerCase();
+        const tel = String((buyer.phone && (buyer.phone.number || buyer.phone)) || buyer.phone_number || '').replace(/\D/g, '');
+        const ident = String(email || tel || '').toLowerCase(); if (!ident) continue;
+        const valor = usdEs * camFb;
+        db.prepare(`INSERT INTO vendas_reais(ordem_chave,provider,bucket,produto,valor,moeda,criado_local,criado_em,atualizado_em)
+          VALUES(?,?,?,?,?,?,?,?,?)
+          ON CONFLICT(ordem_chave) DO UPDATE SET valor=excluded.valor, atualizado_em=excluded.atualizado_em`)
+          .run('hotmart|Baixista Pró Espanhol|' + dia + '|' + ident, 'hotmart', 'Baixista Pró Espanhol', prodN, valor, 'BRL', dia, agora(), agora());
+      }
+    }
+    console.log('[vendas-reais] backfill concluido (' + rows.length + ' webhooks).');
+  } catch (e: any) { console.log('[vendas-reais] backfill erro (seguindo):', e && e.message || e); }
+}
+try { _vendasReaisBackfill(); } catch { /* best-effort */ }
+// ============ fim [+vendas-reais] ============
+
+
 app.post('/webhook/payment/:provider', async (req, res) => {
   try {
     const provider = String(req.params.provider || '').toLowerCase();
@@ -4338,6 +4446,7 @@ app.post('/webhook/payment/:provider', async (req, res) => {
       if (_exT) db.prepare(`UPDATE transacoes SET valor=?, status=?, provider=?, produto=?, contato_id=COALESCE(contato_id,?) WHERE id=?`).run(Number(p.valor || 0), _stF, provider, p.produtoNome || '', _cidT, p.pedido);
       else db.prepare(`INSERT INTO transacoes(id,projeto,contato_id,produto,valor,status,provider,criado_em) VALUES(?,?,?,?,?,?,?,?)`).run(p.pedido, _projT, _cidT, p.produtoNome || '', Number(p.valor || 0), _stF, provider, agora());
     } catch { /* faturamento best-effort */ }
+    try { _registrarVendaRealLastlink(b, p); } catch { /* vendas-reais best-effort */ }
     // [UTM atribuicao #UTM] log do payload cru + grava UTMs na transacao
     try { db.prepare(`INSERT OR REPLACE INTO webhook_pagamento_log(id,provider,pedido,raw_json,criado_em) VALUES(?,?,?,?,?)`).run(provider + ':' + String(p.pedido || ''), provider, String(p.pedido || ''), JSON.stringify(b).slice(0, 20000), agora()); } catch { /* log best-effort */ }
     try {
@@ -15721,6 +15830,7 @@ app.post('/webhook/hotmart', async (req: any, res: any) => {
     const dd: any = db.prepare(`INSERT OR IGNORE INTO hotmart_entregue(pedido,email,criado_em) VALUES(?,?,?)`).run(pedido, email, agora());
     if (!dd.changes) return res.json({ ok: true, duplicado: true });
     _hotmartRegistraVenda(pedido, projRastreio, produtoNome, _valorC);
+    try { if (projRastreio === 'bajista') await _registrarVendaRealHotmartES(pedido, email, telefone, produtoNome); } catch { /* vendas-reais ES best-effort */ }
     try { _acMatricularPorVenda({ produtoNome, email, nome }); } catch { /* best-effort */ }
     await _capiPurchase(); // [+hotmart-capi 15/11] espelha a compra no pixel isolado do Bajista
     let tok = '';
@@ -17938,7 +18048,7 @@ console.log('[+obs-audiencia] rota /obs/audiencia carregada (audiencia ao vivo Y
     };
     const taxaPct = (): number => { const v = Number((CONFIG as any).painelTaxaPct); return isFinite(v) && v > 0 ? v : 15; };
     const impPct = (): number => { const v = Number((CONFIG as any).painelImpostoPct); return isFinite(v) && v >= 0 ? v : 12; };
-    const _pnlTaxaProd = (produto: string): number => { try { if (String(produto || '') === 'Baixista Pró Espanhol') return 21.5; } catch { /* */ } return taxaPct(); }; // [+taxa-por-produto 26/11] Hotmart Bajista ES = 21,5% (IVA+comissao; liquido real) — resto segue taxaPct()
+    const _pnlTaxaProd = (produto: string): number => { try { if (String(produto || '') === 'Baixista Pró Espanhol') return 0; if (String(produto || '') === 'Baixo') return Number(pubFlag('taxa_lastlink_pct', '10')) || 10; } catch { /* */ } return taxaPct(); }; // [+taxa-por-produto 26/11] Hotmart Bajista ES = 21,5% (IVA+comissao; liquido real) — resto segue taxaPct()
 
     const _pnlProduto = (nome: string): string => {
       const t = String(nome || '').toLowerCase();
@@ -18060,7 +18170,7 @@ console.log('[+obs-audiencia] rota /obs/audiencia carregada (audiencia ao vivo Y
       // (p.vendas) NAO e mais somada ao total — fica so como detalhe (vendasAds).
       const _txByProd: Record<string, { total: number; fat: number }> = {};
       try {
-        const _txrows = db.prepare(`SELECT produto, COUNT(*) n, COALESCE(SUM(valor),0) v FROM transacoes WHERE status='liquidada' AND valor > 0 AND date(criado_em,'-3 hours') >= ? AND date(criado_em,'-3 hours') <= ? GROUP BY produto`).all(deFinal, ateFinal) as any[];
+        const _txrows = db.prepare(`SELECT produto, COUNT(*) n, COALESCE(SUM(valor),0) v FROM transacoes WHERE status='liquidada' AND valor > 0 AND provider NOT IN ('lastlink','hotmart') AND date(criado_em,'-3 hours') >= ? AND date(criado_em,'-3 hours') <= ? GROUP BY produto`).all(deFinal, ateFinal) as any[];
         for (const r of _txrows) {
           const b = _pnlProduto(r.produto || '');
           const o = _txByProd[b] || (_txByProd[b] = { total: 0, fat: 0 });
@@ -18068,6 +18178,16 @@ console.log('[+obs-audiencia] rota /obs/audiencia carregada (audiencia ao vivo Y
           if (!porProd[b]) porProd[b] = { produto: b, gasto: 0, vendas: 0, fat: 0, leads: 0, cliques: 0, impressoes: 0, ic: 0 }; // bucket sem anuncio (venda organica)
         }
       } catch { /* todas-vendas best-effort */ }
+      // [+vendas-reais 01/12] LastLink + Hotmart ES entram pelo valor REAL (tabela vendas_reais), fora do transacoes acima
+      try {
+        const _vrrows = db.prepare(`SELECT produto, COUNT(*) n, COALESCE(SUM(valor),0) v FROM vendas_reais WHERE criado_local >= ? AND criado_local <= ? GROUP BY produto`).all(deFinal, ateFinal) as any[];
+        for (const r of _vrrows) {
+          const bb = _pnlProduto(r.produto || '');
+          const o = _txByProd[bb] || (_txByProd[bb] = { total: 0, fat: 0 });
+          o.total += Number(r.n || 0); o.fat += Number(r.v || 0);
+          if (!porProd[bb]) porProd[bb] = { produto: bb, gasto: 0, vendas: 0, fat: 0, leads: 0, cliques: 0, impressoes: 0, ic: 0 };
+        }
+      } catch { /* vendas-reais painel best-effort */ }
       const _txTotal = { total: 0, fat: 0 };
       for (const b of Object.keys(_txByProd)) { const r = _txByProd[b]; _txTotal.total += r.total; _txTotal.fat += r.fat; }
       const tx = taxaPct();
@@ -18114,7 +18234,7 @@ console.log('[+obs-audiencia] rota /obs/audiencia carregada (audiencia ao vivo Y
       const _subMap: Record<string, any> = {};
       const _subKey = (inst: string, lab: string): string => inst + '||' + lab;
       try {
-        const _subrows = db.prepare(`SELECT produto, COUNT(*) n, COALESCE(SUM(valor),0) v FROM transacoes WHERE status='liquidada' AND valor > 0 AND date(criado_em,'-3 hours') >= ? AND date(criado_em,'-3 hours') <= ? GROUP BY produto`).all(deFinal, ateFinal) as any[];
+        const _subrows = db.prepare(`SELECT produto, COUNT(*) n, COALESCE(SUM(valor),0) v FROM transacoes WHERE status='liquidada' AND valor > 0 AND provider NOT IN ('lastlink','hotmart') AND date(criado_em,'-3 hours') >= ? AND date(criado_em,'-3 hours') <= ? GROUP BY produto`).all(deFinal, ateFinal) as any[];
         for (const r of _subrows) {
           const inst = _pnlProduto(r.produto || ''); const lab = _pnlLabelProduto(r.produto || '');
           const k = _subKey(inst, lab);
@@ -18122,6 +18242,16 @@ console.log('[+obs-audiencia] rota /obs/audiencia carregada (audiencia ao vivo Y
           o.vendas += Number(r.n || 0); o.fat += Number(r.v || 0);
         }
       } catch { /* subprodutos best-effort */ }
+      // [+vendas-reais 01/12] subprodutos LastLink + ES pelo valor REAL
+      try {
+        const _vrsub = db.prepare(`SELECT produto, COUNT(*) n, COALESCE(SUM(valor),0) v FROM vendas_reais WHERE criado_local >= ? AND criado_local <= ? GROUP BY produto`).all(deFinal, ateFinal) as any[];
+        for (const r of _vrsub) {
+          const inst = _pnlProduto(r.produto || ''); const lab = _pnlLabelProduto(r.produto || '');
+          const k = _subKey(inst, lab);
+          const o = _subMap[k] || (_subMap[k] = { instrumento: inst, produto: lab, vendas: 0, fat: 0, gasto: 0, cliques: 0, impressoes: 0, leads: 0, ic: 0 });
+          o.vendas += Number(r.n || 0); o.fat += Number(r.v || 0);
+        }
+      } catch { /* vendas-reais sub best-effort */ }
       for (const a of (anuncios || [])) {
         const inst = _pnlProdDeAd(a); const lab = _pnlLabelProduto((a && (a.campaign_nome || a.ad_nome)) || '');
         const k = _subKey(inst, lab);
