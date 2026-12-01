@@ -4353,19 +4353,19 @@ function _vendaRealUpsertLastlink(ordem_chave: string, bucket: string, produto: 
 function _registrarVendaRealLastlink(b: any, p: any): void {
   try {
     if (classificaPagamento('lastlink', p.status) !== 'aprovado') return;
-    const ident = String(p.email || p.telefone || p.pedido || '').toLowerCase(); if (!ident) return;
+    const ident = String(p.email || p.telefone || '').toLowerCase(); if (!ident) return;
     let total = 0;
     try { for (const it of _itensPagamento('lastlink', b)) total += _precoItemBaixo(it.produtoNome); } catch { /* */ }
     if (total <= 0) total = _precoItemBaixo(p.produtoNome || '');
     if (total <= 0) return;
     const bucket = _recProdutoBucket(p.produtoNome || '');
     const dia = _dataBrasilia();
-    _vendaRealUpsertLastlink('lastlink|' + bucket + '|' + dia + '|' + ident, bucket, p.produtoNome || '', total, dia);
+    _vendaRealUpsertLastlink('lastlink|' + dia + '|' + ident, bucket, p.produtoNome || '', total, dia);
   } catch { /* best-effort */ }
 }
 async function _registrarVendaRealHotmartES(pedido: string, email: string, telefone: string, produto: string): Promise<void> {
   try {
-    const ident = String(email || telefone || pedido || '').toLowerCase(); if (!ident) return;
+    const ident = String(email || telefone || '').toLowerCase(); if (!ident) return;
     const usd = Number(pubFlag('hotmart_es_usd_liquido', '6.83')) || 6.83;
     const cam = await _cambioUsdBrl();
     const valor = usd * cam;
@@ -4378,6 +4378,7 @@ async function _registrarVendaRealHotmartES(pedido: string, email: string, telef
 }
 function _vendasReaisBackfill(): void {
   try {
+    try { if (pubFlag('vendas_reais_rebuild_v2','0') !== '1') { db.exec('DELETE FROM vendas_reais'); setPubFlag('vendas_reais_rebuild_v2','1'); } } catch { /* [+vendas-reais-fix 01/12] reconstrucao unica */ }
     const n = (db.prepare(`SELECT COUNT(*) n FROM vendas_reais`).get() as any)?.n || 0;
     if (n > 0) return;
     const camFb = Number(pubFlag('cambio_usd_brl_fallback', '5.30')) || 5.30;
@@ -4389,12 +4390,12 @@ function _vendasReaisBackfill(): void {
       if (row.provider === 'lastlink') {
         const p = normalizaPagamento('lastlink', b);
         if (classificaPagamento('lastlink', p.status) !== 'aprovado') continue;
-        const ident = String(p.email || p.telefone || p.pedido || '').toLowerCase(); if (!ident) continue;
+        const ident = String(p.email || p.telefone || '').toLowerCase(); if (!ident) continue;
         let total = 0; try { for (const it of _itensPagamento('lastlink', b)) total += _precoItemBaixo(it.produtoNome); } catch { /* */ }
         if (total <= 0) total = _precoItemBaixo(p.produtoNome || '');
         if (total <= 0) continue;
         const bucket = _recProdutoBucket(p.produtoNome || '');
-        _vendaRealUpsertLastlink('lastlink|' + bucket + '|' + dia + '|' + ident, bucket, p.produtoNome || '', total, dia);
+        _vendaRealUpsertLastlink('lastlink|' + dia + '|' + ident, bucket, p.produtoNome || '', total, dia);
       } else {
         const d: any = b.data || b;
         const st = String((d.purchase && d.purchase.status) || b.status || '').toUpperCase();
@@ -18361,7 +18362,7 @@ console.log('[+obs-audiencia] rota /obs/audiencia carregada (audiencia ao vivo Y
         + 'html+="</div></div>";'
         + 'html+="<div class=panel><h2>💰 Resultado real — o que sobra ("+esc(SELP||SEL)+")</h2>";'
         + 'html+=lin("Faturamento bruto","",brl(p.fat),false);'
-        + 'html+=lin("Taxa da plataforma","LastLink · "+x(DADOS.taxaPct)+"%","− "+brl(p.taxaPlataforma),true);'
+        + 'html+=lin("Taxa da plataforma","LastLink · "+x(p.fat>0?Math.round(p.taxaPlataforma/p.fat*100):DADOS.taxaPct)+"%","− "+brl(p.taxaPlataforma),true);'
         + 'html+=lin("Imposto do Meta","sobre ads · "+x(DADOS.impostoPct)+"%","− "+brl(p.impostoMeta),true);'
         + 'html+=lin("Investido em anuncios","Gerenciador","− "+brl(p.gasto),true);'
         + 'html+="<div class=\\"res "+(p.lucro<0?"neg":"")+"\\"><div class=l>"+(p.lucro<0?"🔻":"✅")+" Lucro liquido</div><div><div class=big>"+brl(p.lucro)+"</div><div class=mar>Margem "+pct(p.margem)+" · "+num(p.cliques)+" cliques · "+num(p.impressoes)+" impressoes</div></div></div>";'
