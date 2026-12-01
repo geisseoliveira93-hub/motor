@@ -16245,7 +16245,8 @@ function _ocElegiveis(): any[] {
   });
 }
 function _ocTxt(): string {
-  return '🎸 {nome}, uma condição especial pra você que já é aluno do *Método Baixista Pró*:\n\nVocê já tem as *20 frases prontas*. Pra aplicar elas em qualquer louvor, dá pra completar com o *Kit Completo*:\n\n🎵 *200 cifras simplificadas* (100 Clássicos do Gospel + 100 da Harpa Cristã)\n🥁 Os *11 ritmos e grooves* mais usados em 99% dos louvores\n\nOs dois juntos por *R$ 29* (em vez de R$ 194).\n👉 https://lastlink.com/p/C9569E3D7/checkout-payment/\n\nÉ uma condição só pra quem já é aluno. Qualquer dúvida, é só me chamar aqui. 🙌';
+  // [+oferta-combo-backfill copy black/24h 01/12] formatacao WhatsApp
+  return '🎸 {nome}, chegou uma *condição de Black só pra você* que já é aluno do Método Baixista Pró:\nVocê já tem as 20 frases prontas. Agora completa o combo e aplica elas em qualquer louvor com o Kit Completo:\n🎵 *200 cifras simplificadas (100 Clássicos do Gospel + 100 da Harpa Cristã)*\n🥁 *Os 11 ritmos e grooves mais usados em 99% dos louvores*\n\nOs dois juntos por R$ 29 (de R$ 194).\n⏳ *Atenção: essa condição de Black vale só nas próximas 24 horas* — depois sai do ar e volta pro preço cheio.\n👉 Garanta agora: https://lastlink.com/p/C9569E3D7/checkout-payment/\nQualquer dúvida, é só me chamar aqui. 🙌';
 }
 app.get('/baixista-pro/oferta-combo', (_req: any, res: any) => {
   try {
@@ -16263,15 +16264,21 @@ app.post('/baixista-pro/oferta-combo', (req: any, res: any) => {
     if (b.confirmar !== true) { _ndOk(res, { previa: true, elegiveis: eleg.length, amostra: eleg.slice(0, 15).map((r: any) => ({ nome: r.nome, telefone: r.telefone })) }); return; }
     const limite = Number(b.limite) > 0 ? Number(b.limite) : eleg.length;
     const lista = eleg.slice(0, limite);
+    // [+oferta-combo-backfill 01/12] texto: permite trocar a copy sem redeploy (b.texto). porDia: espaca em lotes/dia (default 20).
+    const _txtBase = (typeof b.texto === 'string' && b.texto.trim()) ? String(b.texto) : _ocTxt();
+    const _porDia = Number(b.porDia) > 0 ? Number(b.porDia) : 20;
     let enviados = 0, erros = 0;
-    for (const r of lista) {
+    for (let _i = 0; _i < lista.length; _i++) {
+      const r = lista[_i];
       try {
-        enfileirarFluxo('baixo' as any, r.telefone, [{ tipo: 'texto', texto: _ocTxt(), delaySegundos: 0, janela: { de: '08:00', ate: '20:00' } } as any], r.nome || '', { chamarPeloNome: true, nomeFallback: '' }, 'Baixo', 'oferta-combo-baixista');
+        const _diaOffset = Math.floor(_i / _porDia);
+        const _delay = _diaOffset * 86400; // agenda 1 lote por dia; a janela 08-20h segura dentro do horario
+        enfileirarFluxo('baixo' as any, r.telefone, [{ tipo: 'texto', texto: _txtBase, delaySegundos: _delay, janela: { de: '08:00', ate: '20:00' } } as any], r.nome || '', { chamarPeloNome: true, nomeFallback: '' }, 'Baixo', 'oferta-combo-baixista');
         db.prepare(`INSERT OR IGNORE INTO bx_oferta_combo_enviado(telefone,nome,enviado_em) VALUES(?,?,?)`).run(r.telefone, r.nome || '', agora());
         enviados++;
       } catch (e) { erros++; }
     }
-    _ndOk(res, { enviados, erros, restantes: _ocElegiveis().length });
+    _ndOk(res, { enviados, erros, por_dia: _porDia, dias: Math.ceil(enviados / _porDia), restantes: _ocElegiveis().length });
   } catch (e) { _ndErr(res, e); }
 });
 
