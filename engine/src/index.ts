@@ -4589,7 +4589,7 @@ app.post('/webhook/payment/:provider', async (req, res) => {
     } catch { /* painel-trafego best-effort: nunca quebra a entrega */ }
     if (categoria === 'aprovado') { try { _acMatricularPorVenda(p); } catch { /* academy best-effort */ } }
     if (categoria === 'aprovado') { try { _acAcessoNaVenda(p, b, provider); } catch { /* acesso-academy best-effort: nunca quebra a entrega */ } }
-    if (categoria === 'aprovado') { try { for (const _itMat of _itensPagamento(provider, b)) { const _mnMat = String((_itMat && _itMat.produtoNome) || ''); if (_mnMat && _mnMat.toLowerCase() !== String(p.produtoNome || '').toLowerCase()) { _acMatricularPorVenda({ produtoId: _itMat.produtoId, produtoNome: _itMat.produtoNome, email: p.email, nome: p.nome }); } } } catch { /* [+combo-bump-matricula 30/11 restaurado 01/12] matricula os bumps tambem (ex.: Guia Express de Ritmos no kit); best-effort */ } }
+    if (categoria === 'aprovado') { try { for (const _itMat of _itensPagamento(provider, b)) { const _mnMat = String((_itMat && _itMat.produtoNome) || ''); if (_mnMat && _mnMat.toLowerCase() !== String(p.produtoNome || '').toLowerCase()) { _acMatricularPorVenda({ produtoId: _itMat.produtoId, produtoNome: _itMat.produtoNome, email: p.email, nome: p.nome, telefone: p.telefone }); } } } catch { /* [+combo-bump-matricula 30/11 restaurado 01/12] matricula os bumps tambem (ex.: Guia Express de Ritmos no kit); best-effort */ } }
     if (categoria === 'aprovado') { try { _ckWebhookPaid(p); } catch { /* checkout-proprio best-effort: nunca quebra a entrega */ } }
     // [email-entrega] e-mail automatico na compra (POR PRODUTO). INERTE ate pub_kv 'email_entrega_ativo'='1' e so com template casado.
     if (categoria === 'aprovado' && pubFlag('email_entrega_ativo','0')==='1') { try { await _emailEntregaCompra(projeto, p.email, p.nome, p.produtoId, p.produtoNome); } catch { /* email-entrega best-effort: nunca quebra a entrega */ } }
@@ -15857,7 +15857,7 @@ app.post('/webhook/hotmart', async (req: any, res: any) => {
     if (!dd.changes) return res.json({ ok: true, duplicado: true });
     _hotmartRegistraVenda(pedido, projRastreio, produtoNome, _valorC);
     try { if (projRastreio === 'bajista') await _registrarVendaRealHotmartES(pedido, email, telefone, produtoNome); } catch { /* vendas-reais ES best-effort */ }
-    try { _acMatricularPorVenda({ produtoNome, email, nome }); } catch { /* best-effort */ }
+    try { _acMatricularPorVenda({ produtoNome, email, nome, telefone }); } catch { /* best-effort */ }
     await _capiPurchase(); // [+hotmart-capi 15/11] espelha a compra no pixel isolado do Bajista
     let tok = '';
     try { const al: any = db.prepare(`SELECT token_login FROM academy_matriculas WHERE lower(email)=?`).get(email); tok = (al && al.token_login) || ''; if (!tok) { tok = _acToken(); db.prepare(`UPDATE academy_matriculas SET token_login=? WHERE lower(email)=?`).run(tok, email); } } catch { /* */ }
@@ -17374,6 +17374,7 @@ const _acMatricularPorVenda = (v: any): void => {
     let al = db.prepare(`SELECT * FROM academy_matriculas WHERE lower(email)=?`).get(email) as any;
     let id = al && al.id;
     if (!al) { id = randomUUID(); const tok = _acToken(); db.prepare(`INSERT INTO academy_matriculas (id,nome,email,token_login,ativo,criado_em) VALUES (?,?,?,?,1,?)`).run(id, v.nome || '', email, tok, agora()); }
+    try { const _telM = String((v && v.telefone) || '').replace(/\D/g, ''); if (_telM && id) db.prepare(`UPDATE academy_matriculas SET telefone=? WHERE id=? AND (telefone IS NULL OR telefone='')`).run(_telM, id); } catch { /* [+matricula-telefone 03/12] grava telefone p/ {link_magico} achar o aluno; nunca sobrescreve */ }
     for (const m of matched) {
       const val = _acValidadeMap(m.validade);
       const ja = db.prepare(`SELECT 1 FROM academy_acesso WHERE aluno_id=? AND alvo_tipo='curso' AND alvo_id=?`).get(id, m.curso_id);
