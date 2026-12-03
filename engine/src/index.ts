@@ -8658,6 +8658,7 @@ function _odBaixarPub(rel: string): string {
 }
 // envia por uma INSTÂNCIA específica (não pelo projeto). Reusa evo().
 async function enviarTextoVia(instancia: string, para: string, texto: string) {
+  if (!texto || !String(texto).trim()) return { ok: false, skipped: 'texto_vazio' } as any; // [+guard-texto-vazio-grupo 03/12] nunca manda bolha vazia no disparo de grupo
   await _simularPresenca(instancia, para, 'composing', texto); // [+presenca] "digitando…" (pula grupo)
   return evo(`/message/sendText/${encodeURIComponent(instancia)}`, 'POST', { number: para, text: texto });
 }
@@ -8929,6 +8930,7 @@ console.log('[etapa23] disparo em lote por filtro (/disparo/enviar-lote) + relat
 try { db.exec(`ALTER TABLE fila_envio ADD COLUMN marcar INTEGER`); } catch { /* ja existe */ }
 // envia MARCANDO todos os membros (mentionsEveryOne). Reusa evo(). Não mexe nas enviar*Via normais.
 async function enviarTextoViaMk(instancia: string, para: string, texto: string) {
+  if (!texto || !String(texto).trim()) return { ok: false, skipped: 'texto_vazio' } as any; // [+guard-texto-vazio-grupo 03/12] idem no disparo com mencao @todos
   return evo(`/message/sendText/${encodeURIComponent(instancia)}`, 'POST', { number: para, text: texto, mentionsEveryOne: true });
 }
 async function enviarMidiaViaMk(instancia: string, para: string, tipo: string, url: string, legenda?: string) {
