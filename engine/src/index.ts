@@ -1036,6 +1036,7 @@ async function _waNumeroExiste(projeto: Projeto, tel: string): Promise<boolean|n
   } catch { return null; }
 }
 async function enviarTexto(projeto: Projeto, para: string, texto: string, instancia?: string) {
+  if (!texto || !String(texto).trim()) return { ok: false, skipped: 'texto_vazio' } as any; // [+guard-texto-vazio 02/12] nunca envia bolha em branco (grupos/DM). add-only
   if (texto && texto.indexOf('{link_magico}') >= 0) texto = texto.replace(/\{link_magico\}/g, _linkMagicoPorTelefone(para));
   // [num-escolha] instancia opcional: manda por um número específico. Sem ela, usa o padrão do projeto.
   const inst = instancia || numeroConectado(projeto)?.instancia;
@@ -1383,6 +1384,30 @@ app.use((req: any, res: any, next: any) => {
     // [+biblia-subdir 26/11] diretorio -> index.html; sem barra final redireciona 301 p/ barra (relativo img/ funcionar). ADD-ONLY.
     try { if (p !== '/index.html' && !/\.[a-z0-9]{1,5}$/i.test(p)) { const _dirP = p.replace(/\/+$/, ''); if (fs.existsSync(BIBLIA_DIR + _dirP + '/index.html') && fs.statSync(BIBLIA_DIR + _dirP + '/index.html').isFile()) { if (!/\/$/.test(p)) { res.statusCode = 301; res.setHeader('Location', _dirP + '/'); res.end(); return; } p = _dirP + '/index.html'; } } } catch { /* biblia-subdir best-effort */ }
     const file = BIBLIA_DIR + p;
+    if (!fs.existsSync(file) || !fs.statSync(file).isFile()) { res.status(404).type('html').send('<h1>404</h1>'); return; }
+    res.setHeader('Content-Type', _bibliaCT(file));
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.removeHeader('X-Frame-Options');
+    fs.createReadStream(file).pipe(res);
+  } catch (e) { res.status(500).send('erro'); }
+});
+
+// [afiliados-site 02/12] subdominio afiliados.melodiaseriffs.com.br serve a landing "Formacao Afiliados com Proposito"
+// (index.html self-contained, SVG/CSS inline) DIRETO do motor, SEM x-api-key. Arquivos em engine/src/afiliados-site/. ADD-ONLY. Espelha o handler biblia-site.
+const AFILIADOS_HOST = 'afiliados.melodiaseriffs.com.br';
+const AFILIADOS_DIR = (() => {
+  const c = [process.cwd() + '/src/afiliados-site', process.cwd() + '/afiliados-site', '/app/src/afiliados-site'];
+  for (const d of c) { try { if (fs.existsSync(d + '/index.html')) return d; } catch { /* */ } }
+  return c[0];
+})();
+app.use((req: any, res: any, next: any) => {
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').toLowerCase().split(':')[0];
+  if (host !== AFILIADOS_HOST) return next();
+  try {
+    let p = decodeURIComponent((req.path || '/').split('?')[0]);
+    if (p === '/' || p === '') p = '/index.html';
+    if (p.indexOf('..') >= 0) { res.status(400).send('bad'); return; }
+    const file = AFILIADOS_DIR + p;
     if (!fs.existsSync(file) || !fs.statSync(file).isFile()) { res.status(404).type('html').send('<h1>404</h1>'); return; }
     res.setHeader('Content-Type', _bibliaCT(file));
     res.setHeader('Cache-Control', 'public, max-age=3600');
