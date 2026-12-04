@@ -4171,6 +4171,17 @@ app.post('/webhook/evolution', (req, res) => {
       const telefone = String(data.key?.remoteJid || '').replace(/@.*/, '');
       const ehGrupo = String(data.key?.remoteJid || '').includes('@g.us'); // etapa19c: NUNCA responder em GRUPOS (evita flood) — agente/automações só 1-a-1
       let texto = data.message?.conversation || data.message?.extendedTextMessage?.text || '';
+      // [+agente-humano-wa 03/12] resposta MANUAL do nosso numero (fromMe) que o AGENTE nao enviou -> Ezequias assumiu -> para o agente nessa conversa.
+      if (telefone && data.key?.fromMe) {
+        try {
+          const _txtOut = String(texto || '').replace(/\s+/g, ' ').trim();
+          if (_txtOut) {
+            const _chaveSaida = projeto + '|' + telefone + '|' + _txtOut.slice(0, 160);
+            const _ehAgente = db.prepare(`SELECT 1 FROM agente_saidas WHERE chave=? AND criado_em > ?`).get(_chaveSaida, new Date(Date.now() - 10 * 60000).toISOString());
+            if (!_ehAgente) { try { db.prepare(`UPDATE agente_conversas SET status='humano', atualizado_em=? WHERE telefone=? AND status='ativo'`).run(agora(), telefone); } catch { /* */ } }
+          }
+        } catch { /* humano-wa best-effort */ }
+      }
       if (telefone && !data.key?.fromMe) {
         // [+dedup-webhook 19/11] Evolution às vezes reenvia o MESMO messages.upsert -> o agente respondia 2x.
         // Dedup pelo id da mensagem: id já visto = ignora TUDO (não grava, não roda agente). So adiciona.
@@ -5459,6 +5470,9 @@ async function _chamarLLM(messages: any[], modelo: string, temperatura: number, 
 
 // --------- Runtime do agente: processa UMA mensagem recebida ---------
 // opts.teste=true: nao envia pelo WhatsApp, devolve as respostas num array (pro Chat de teste).
+// [+agente-saidas 03/12] registra o texto que o AGENTE enviou (p/ distinguir resposta MANUAL do Ezequias no WhatsApp).
+try { db.exec(`CREATE TABLE IF NOT EXISTS agente_saidas (chave TEXT, criado_em TEXT)`); } catch { /* */ }
+setInterval(() => { try { db.prepare(`DELETE FROM agente_saidas WHERE criado_em < ?`).run(new Date(Date.now() - 2 * 86400000).toISOString()); } catch { /* */ } }, 6 * 3600 * 1000);
 async function processarMensagemAgente(projeto: string, telefone: string, texto: string, nome?: string, contatoId?: string, opts?: any): Promise<any> {
   const teste = !!(opts && opts.teste);
   const agente = _resolverAgente(projeto, contatoId, opts) || agenteDoProjeto(projeto);
@@ -5477,6 +5491,23 @@ async function processarMensagemAgente(projeto: string, telefone: string, texto:
 
   let historico: any[] = [];
   try { historico = JSON.parse(conversa.historico || '[]'); } catch { historico = []; }
+  // [+agente-antiflood 03/12] trava anti-reprocessamento: o leitor de IG do PC reenvia a MESMA conversa -> o agente repetia tudo ("monte de mensagem").
+  if (!(opts && (opts.ativacaoManual || opts.teste))) {
+    try {
+      const _lastH = historico.length ? historico[historico.length - 1] : null;
+      const _lastUser = [...historico].reverse().find((h: any) => h && h.role === 'user');
+      if (_lastH && (_lastH.role === 'assistant' || _lastH.role === 'tool') && _lastUser && String(_lastUser.content || '').trim() === String(texto || '').trim()) {
+        return { ok: true, respostas: [], motivo: 'dedup_reenvio', status: conversa.status };
+      }
+      const _jaRespondeuAlguma = historico.some((h: any) => h && h.role === 'assistant');
+      const _atz = new Date(String(conversa.atualizado_em || '')).getTime();
+      if (_jaRespondeuAlguma && _atz && (Date.now() - _atz) < 60 * 1000) {
+        historico.push({ role: 'user', content: texto });
+        try { db.prepare(`UPDATE agente_conversas SET historico=?, contato_id=COALESCE(contato_id,?), atualizado_em=? WHERE id=?`).run(JSON.stringify(historico).slice(0, 200000), contatoId || null, conversa.atualizado_em, conversa.id); } catch { /* */ }
+        return { ok: true, respostas: [], motivo: 'cooldown', status: conversa.status };
+      }
+    } catch { /* antiflood best-effort */ }
+  }
   historico.push({ role: 'user', content: texto });
   // [lembretes-sessao] guarda a instância que atendeu o lead p/ os lembretes saírem pelo MESMO número
   try { if (opts && opts.instancia) (conversa as any).instancia = String(opts.instancia); } catch { /* best-effort */ }
@@ -5517,6 +5548,7 @@ async function processarMensagemAgente(projeto: string, telefone: string, texto:
       if (conteudo) {
         historico.push({ role: 'assistant', content: conteudo });
         respostasEnviadas.push(conteudo);
+        try { db.prepare(`INSERT INTO agente_saidas(chave,criado_em) VALUES(?,?)`).run(projeto + '|' + telefone + '|' + String(conteudo).replace(/\s+/g, ' ').trim().slice(0, 160), agora()); } catch { /* agente-saidas best-effort */ }
         if (!teste && !(opts && opts.naoEnviar)) { try { await enviarTexto(projeto as any, telefone, _tracarCheckoutUTM(projeto, telefone, conteudo), (opts && opts.instancia) ? String(opts.instancia) : undefined); } catch (e) { console.log('[agente] enviarTexto falhou', e); } }
       }
       break; // sem tool_calls => fim do turno
@@ -5573,6 +5605,25 @@ app.get('/agente/conversas', (req, res) => {
   res.json({ ok: true, conversas: db.prepare(`SELECT id,projeto,telefone,status,atualizado_em FROM agente_conversas WHERE projeto=? ORDER BY atualizado_em DESC LIMIT 200`).all(projeto) });
 });
 app.post('/agente/conversa/reativar', (req, res) => { db.prepare(`UPDATE agente_conversas SET status='ativo', atualizado_em=? WHERE id=?`).run(agora(), String((req.body || {}).id || '')); res.json({ ok: true }); });
+// [+agente-pausa 03/12] pausa o agente num contato (vira 'humano'). Instagram: o leitor do PC chama isto ao detectar envio manual. So volta pro agente via /agente/conversa/reativar ou atribuir-agente.
+app.post('/agente/pausar', (req, res) => {
+  const b = req.body || {};
+  const projeto = String(b.projeto || '');
+  const ident = String(b.ident || b.igUser || '').trim();
+  const telefone = String(b.telefone || (ident ? ('ig:' + ident.replace(/^ig:/, '')) : '')).trim();
+  const texto = String(b.texto || '').replace(/\s+/g, ' ').trim();
+  if (!telefone) return res.status(400).json({ ok: false, erro: 'alvo_obrigatorio' });
+  try {
+    // se veio o texto do ULTIMO envio nosso: so pausa se NAO foi o agente que mandou (= resposta manual do humano).
+    if (texto) {
+      const _chave = projeto + '|' + telefone + '|' + texto.slice(0, 160);
+      const _ehAgente = db.prepare(`SELECT 1 FROM agente_saidas WHERE chave=? AND criado_em > ?`).get(_chave, new Date(Date.now() - 24 * 3600000).toISOString());
+      if (_ehAgente) return res.json({ ok: true, pausadas: 0, motivo: 'eco_do_agente' });
+    }
+    const info = db.prepare(`UPDATE agente_conversas SET status='humano', atualizado_em=? WHERE telefone=? AND status='ativo'`).run(agora(), telefone);
+    res.json({ ok: true, pausadas: (info as any).changes });
+  } catch (e: any) { res.status(500).json({ ok: false, erro: String(e && e.message || e) }); }
+});
 app.get('/agente/conversa', (req, res) => {
   try {
     const id = String(req.query.id || '');
@@ -8433,6 +8484,30 @@ app.use('/media', express.static(MEDIA_DIR));
 // Aqui apagamos os que passaram de N dias (pub_kv 'media_cache_dias', padrao 3), PRESERVANDO as subpastas
 // (academy/curso, email-anexos, yt-snaps, tt-snaps, etc.) e os arquivos recentes (post/live em andamento).
 // Assim o HD nao enche sozinho. So ADICIONA; best-effort; nunca quebra a postagem/entrega.
+// [+media-protege 03/12] BLINDAGEM da limpeza automatica (pedido do Ezequias 03/12). A limpeza de 05/11 apagou 23 PDFs
+// de aulas (e-books dos kits, guias, apostilas) porque eles ficam SOLTOS em /data/media e o rclone grava neles a data
+// ORIGINAL do OneDrive (entao pareciam 'velhos' logo depois de baixar). Regras novas, so ADICIONADAS:
+//  (1) PDF solto NUNCA e apagado pela limpeza (e-book/apostila/material de curso ou de entrega);
+//  (2) arquivo solto citado nas tabelas VIVAS do sistema (aulas, cursos, paginas, webinarios, funis, fluxos de
+//      entrega, configs, envios salvos) NUNCA e apagado;
+//  (3) a idade conta de quando o arquivo chegou no servidor (ctime), nao da data do OneDrive.
+const _MEDIA_PROTEGE_TABELAS: Array<[string, string]> = [['academy_aulas', 'anexos'], ['academy_aulas', 'descricao'], ['academy_cursos', '*'], ['paginas', '*'], ['webinarios', '*'], ['wbr_funis', '*'], ['pub_kv', 'valor'], ['envios_salvos', 'payload_json'], ['fluxo_campanhas', 'fluxo_json'], ['fluxos_entrega', '*'], ['jornada_cfg', '*']];
+function _mediaProtegidosSet(): Set<string> {
+  const s = new Set<string>();
+  const re = /\/media\/([A-Za-z0-9._%\-]+\.[A-Za-z0-9]{2,5})(?=["'\s?#)<>\\,;&]|$)/g;
+  for (const [t, c0] of _MEDIA_PROTEGE_TABELAS) {
+    try {
+      const cols: string[] = c0 === '*' ? (db.prepare(`PRAGMA table_info("${t}")`).all() as any[]).map((c: any) => String(c.name)) : [c0];
+      for (const c of cols) {
+        try {
+          const rows = db.prepare(`SELECT "${c}" AS v FROM "${t}" WHERE "${c}" LIKE ?`).all('%/media/%') as any[];
+          for (const r of rows) for (const m of String(r.v).matchAll(re)) { let f = m[1]; try { f = decodeURIComponent(f); } catch { /* */ } s.add(f); }
+        } catch { /* coluna sem texto: pula */ }
+      }
+    } catch { /* tabela nao existe: pula */ }
+  }
+  return s;
+}
 function _mediaCacheSweep(): { apagados: number; bytes: number; dias: number; ativo: boolean } {
   let apagados = 0, bytes = 0, dias = 3;
   const ativo = pubFlag('media_cache_sweep_ativo', '1') === '1';
@@ -8440,11 +8515,15 @@ function _mediaCacheSweep(): { apagados: number; bytes: number; dias: number; at
   if (!ativo) return { apagados, bytes, dias, ativo };
   try {
     const limite = Date.now() - dias * 86400000;
+    let _protegidos = new Set<string>(); try { _protegidos = _mediaProtegidosSet(); } catch { /* */ } // [+media-protege 03/12]
     for (const nome of fs.readdirSync(MEDIA_DIR)) {
       try {
         const p = MEDIA_DIR + '/' + nome;
         const st = fs.statSync(p);
         if (!st.isFile()) continue;         // preserva subpastas (academy, email-anexos, snaps...)
+        if (/\.pdf$/i.test(nome)) continue;   // [+media-protege 03/12] (1) PDF solto nunca sai (e-book/apostila de curso)
+        if (_protegidos.has(nome)) continue;   // [+media-protege 03/12] (2) arquivo usado pelo sistema nunca sai
+        if (st.ctimeMs > limite) continue;     // [+media-protege 03/12] (3) idade conta de quando chegou no servidor
         if (st.mtimeMs > limite) continue;  // mantem os recentes (post/live em andamento)
         const sz = st.size; fs.unlinkSync(p); apagados++; bytes += sz;
       } catch { /* arquivo em uso/erro: pula */ }
@@ -8457,6 +8536,14 @@ setTimeout(() => { try { _mediaCacheSweep(); } catch { /* */ } }, 180000);      
 setInterval(() => { try { _mediaCacheSweep(); } catch { /* */ } }, 12 * 3600000);  // a cada 12h
 // manual/status (protegidos por x-api-key — nao sao /media/*): rodar ou conferir o cache na hora
 app.post('/media-cache/limpar', (_req: any, res: any) => { try { return res.json({ ok: true, ..._mediaCacheSweep() }); } catch (e: any) { return res.status(500).json({ ok: false, erro: String(e && e.message || e) }); } });
+// [+media-protege 03/12] conferencia: quantos arquivos soltos estao protegidos e se algum deles esta faltando no disco
+app.get('/media-cache/protegidos', (_req: any, res: any) => {
+  try {
+    const s = _mediaProtegidosSet(); const faltando: string[] = [];
+    for (const f of s) { try { if (!fs.existsSync(MEDIA_DIR + '/' + f)) faltando.push(f); } catch { /* */ } }
+    return res.json({ ok: true, protegidos: s.size, faltando: faltando.length, lista_faltando: faltando.slice(0, 50), regra_pdf: true });
+  } catch (e: any) { return res.status(500).json({ ok: false, erro: String(e && e.message || e) }); }
+});
 app.get('/media-cache/status', (_req: any, res: any) => {
   try {
     let arquivos = 0, bytes = 0, subpastas = 0;
@@ -15125,7 +15212,7 @@ app.get(['/area', '/area/vitrine/home'], (req: any, res: any) => {
 // [+popup-idioma 18/11 Ezequias] Popup que ensina o aluno a trocar a FAIXA DE ÁUDIO (PT/ES) no player,
 // mostrado ao ABRIR um curso com áudio bilíngue. ADD-ONLY. HTML/CSS/JS escopados com prefixo mrpopidi-
 // pra não colidir com a área do aluno. Só aparece nos cursos listados em _ACADEMY_POPUP_IDIOMA_CURSOS.
-const _ACADEMY_POPUP_IDIOMA_CURSOS = ['42825fe8-0b6a-464a-b7c7-1b98048571ff']; // Método Baixista Pró (áudio PT + ES)
+const _ACADEMY_POPUP_IDIOMA_CURSOS = ['42825fe8-0b6a-464a-b7c7-1b98048571ff','1e963d39-12bd-4215-b4cc-fde3692c82eb']; // Método Baixista Pró (áudio PT + ES) + Guia Express de Ritmos e Grooves [+popup-idioma-ritmos 03/12]
 const _acPopupIdioma = (curso: any): string => {
   try { if (!curso || !_ACADEMY_POPUP_IDIOMA_CURSOS.includes(String(curso.id))) return ''; } catch { return ''; }
   return `<div class="mrpopidi-ov" id="mrpopidi" role="dialog" aria-modal="true">
@@ -20197,7 +20284,7 @@ function _ckPaginaHtml(prod: any): string {
       + '<div class="flags"><div class="flag">VISA</div><div class="flag">MASTER</div><div class="flag">ELO</div><div class="flag">AMEX</div><div class="flag">HIPER</div></div></div>') : '')
     + (metodos.indexOf('pix') >= 0 ? ('<div class="panel' + (metodos.indexOf('card') < 0 ? ' show' : '') + '" data-panel="pix"><span class="pill">⚡ Aprovação na hora</span><p style="font-size:13px;color:#3c3947;margin:10px 0 0">Ao clicar em pagar, geramos o QR Code do PIX. O acesso é liberado automaticamente assim que o pagamento cair.</p></div>') : '')
     + (metodos.indexOf('boleto') >= 0 ? ('<div class="panel" data-panel="bol"><p style="font-size:13px;color:#3c3947;margin:4px 0 12px">O boleto é gerado após confirmar e pode levar até 1 dia útil pra compensar.</p><label class="f" style="margin-bottom:0"><span>CPF do pagador</span><input id="b_cpf" class="in" placeholder="000.000.000-00" style="max-width:220px"></label></div>') : '')
-    + '<button class="cta" id="btn" type="button">Pagar e Receber aulas Agora</button>'
+    + '<button class="cta" id="btn" type="button">Pagar agora</button>'
     + '<div id="msg" class="msg"></div>'
     + '<div class="undercta"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>Pagamento processado pela Pagar.me · dados criptografados</div></div></div>'
     + '<div class="summary"><div class="card pad"><div class="prod">' + thumb
