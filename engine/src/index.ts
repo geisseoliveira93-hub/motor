@@ -20005,8 +20005,8 @@ app.get('/checkout/pedidos', (req: any, res: any) => {
     const st = String(req.query.status || '').trim();
     const lim = Math.min(500, Number(req.query.limite || 100));
     const rows = st
-      ? db.prepare(`SELECT id,produto_id,slug,nome,email,telefone,metodo,parcelas,valor_centavos,status,criado_em,pago_em FROM ck_pedidos WHERE status=? ORDER BY criado_em DESC LIMIT ?`).all(st, lim)
-      : db.prepare(`SELECT id,produto_id,slug,nome,email,telefone,metodo,parcelas,valor_centavos,status,criado_em,pago_em FROM ck_pedidos ORDER BY criado_em DESC LIMIT ?`).all(lim);
+      ? db.prepare(`SELECT id,produto_id,slug,nome,email,telefone,metodo,parcelas,valor_centavos,status,criado_em,pago_em,recusa_motivo FROM ck_pedidos WHERE status=? ORDER BY criado_em DESC LIMIT ?`).all(st, lim)
+      : db.prepare(`SELECT id,produto_id,slug,nome,email,telefone,metodo,parcelas,valor_centavos,status,criado_em,pago_em,recusa_motivo FROM ck_pedidos ORDER BY criado_em DESC LIMIT ?`).all(lim);
     res.json({ ok: true, pedidos: rows });
   } catch (e: any) { res.status(500).json({ ok: false, erro: String(e && e.message || e) }); }
 });
