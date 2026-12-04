@@ -19727,6 +19727,8 @@ try { db.exec(`ALTER TABLE ck_produtos ADD COLUMN sem_endereco INTEGER DEFAULT 0
 // de registro (id,canal,criado_em) estourava no try/catch silencioso -> a trava nunca gravava -> no cartao
 // aprovado na hora o checkout mandava (gatilho 1) e o webhook mandava de novo (gatilho 2) = mensagem duplicada.
 try { db.exec(`CREATE TABLE IF NOT EXISTS ck_entregue_msg ( chave TEXT PRIMARY KEY, criado_em TEXT )`); } catch { /* ja existe */ }
+try { db.exec(`ALTER TABLE ck_pedidos ADD COLUMN recusa_motivo TEXT`); } catch { /* ja existe */ } // [+ck-notif 04/12] motivo da recusa (Pagar.me)
+try { db.exec(`CREATE TABLE IF NOT EXISTS ck_notif ( chave TEXT, criado_em TEXT )`); } catch { /* ja existe */ } // [+ck-notif 04/12] dedup dos avisos boleto/pix/recusa
 try {
   db.exec(`CREATE TABLE IF NOT EXISTS ck_cupons (
     id TEXT PRIMARY KEY, codigo TEXT UNIQUE, tipo TEXT DEFAULT 'percent', valor INTEGER DEFAULT 0,
@@ -19826,6 +19828,77 @@ function _ckWebhookPaid(p: any): void {
     _ckConceder(pd.id);
     try { _ckPagoExtras(pd.id); } catch { /* */ }
   } catch { /* best-effort */ }
+}
+
+// [+ck-notif 04/12 Ezequias] avisa em TEMPO REAL: boleto/Pix gerado (aguardando) + recusa de cartao (com motivo).
+// Canais: Telegram (tgEnviar, ja ativo) + painel LogPose (mesmo external_id = pagarme_order_id, casa com o 'approved' do webhook ao pagar).
+// ADD-ONLY, best-effort TOTAL: nunca quebra o checkout. Dedup 6h por pessoa+produto+tipo (evita enxurrada de retentativas).
+function _ckNotificar(pedidoId: string, prod: any, info: any): void {
+  try {
+    const st = String((info && info.statusNorm) || '');
+    const metodo = String((info && info.metodo) || '');
+    const lt = (info && info.lt) || {};
+    const telDig = String((info && info.telDig) || '');
+    const nome = (String((info && info.nome) || '').trim()) || 'Sem nome';
+    const email = String((info && info.email) || '');
+    const prodNome = String((prod && prod.nome) || (info && info.slug) || 'Produto');
+    const prodId = String((prod && prod.id) || '');
+    const vCent = Number((info && info.valorFinal) || 0);
+    const vBRL = 'R$ ' + (vCent / 100).toFixed(2).replace('.', ',');
+    const telFmt = telDig ? telDig : 's/ telefone';
+    let motivo = '';
+    if (st === 'refused') {
+      try {
+        const gr = lt.gateway_response || {};
+        const errs = Array.isArray(gr.errors) ? gr.errors.map((e: any) => String((e && (e.message || e)) || '')).filter(Boolean).join('; ') : '';
+        motivo = String(lt.acquirer_message || errs || lt.acquirer_return_code || lt.gateway_response_code || 'Transacao nao autorizada pela operadora').slice(0, 200);
+      } catch { motivo = 'Transacao nao autorizada'; }
+      try { db.prepare(`UPDATE ck_pedidos SET recusa_motivo=? WHERE id=?`).run(motivo, pedidoId); } catch { /* */ }
+    }
+    let tipo = '';
+    if (st === 'refused') tipo = 'recusa';
+    else if (st === 'pending' && metodo === 'boleto') tipo = 'boleto';
+    else if (st === 'pending' && metodo === 'pix') tipo = 'pix';
+    if (!tipo) return;
+    try {
+      db.exec(`CREATE TABLE IF NOT EXISTS ck_notif (chave TEXT, criado_em TEXT)`);
+      const chave = tipo + '|' + telDig + '|' + prodId;
+      const lim = new Date(Date.now() - 6 * 3600000).toISOString();
+      const ja = db.prepare(`SELECT 1 FROM ck_notif WHERE chave=? AND criado_em > ? LIMIT 1`).get(chave, lim);
+      if (ja) return;
+      db.prepare(`INSERT INTO ck_notif(chave,criado_em) VALUES(?,?)`).run(chave, agora());
+    } catch { /* se a dedup falhar, segue e notifica */ }
+    try {
+      let txt = '';
+      if (tipo === 'recusa') txt = '\u{1F534} <b>Cartao recusado</b>\n' + nome + ' — ' + telFmt + '\n' + prodNome + ' · ' + vBRL + '\nMotivo: ' + motivo + (email ? ('\n' + email) : '');
+      else if (tipo === 'boleto') txt = '\u{1F4C4} <b>Boleto gerado</b> (aguardando pagamento)\n' + nome + ' — ' + telFmt + '\n' + prodNome + ' · ' + vBRL + (email ? ('\n' + email) : '');
+      else txt = '⚡ <b>Pix gerado</b> (aguardando pagamento)\n' + nome + ' — ' + telFmt + '\n' + prodNome + ' · ' + vBRL + (email ? ('\n' + email) : '');
+      try { tgEnviar(txt); } catch { /* */ }
+    } catch { /* */ }
+    try {
+      if (pubFlag('painel_trafego_ativo', '1') === '1' && email) {
+        const url = pubFlag('painel_trafego_webhook_url', 'https://trafego.melodiaseriffs.com.br/api/webhook/api/0f850ae2');
+        const stPnl = tipo === 'recusa' ? 'refused' : 'pending';
+        const body: any = {
+          external_id: String((info && info.ordId) || pedidoId),
+          status: stPnl,
+          amount: vCent / 100,
+          product_external_id: prodId,
+          product_name: prodNome,
+          product_price: vCent / 100,
+          customer_email: email,
+          customer_name: nome,
+          customer_phone: telDig || null,
+          refuse_reason: tipo === 'recusa' ? motivo : null,
+        };
+        const ctrl = new AbortController();
+        const to = setTimeout(() => { try { ctrl.abort(); } catch { /* */ } }, 8000);
+        fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: ctrl.signal })
+          .catch(() => { /* painel best-effort */ })
+          .finally(() => { try { clearTimeout(to); } catch { /* */ } });
+      }
+    } catch { /* */ }
+  } catch { /* best-effort total: nunca quebra o checkout */ }
 }
 
 // --- parse telefone BR -> {area_code, number} ---
@@ -20087,6 +20160,7 @@ app.post('/pay/:slug/cobrar', async (req: any, res: any) => {
     const boletoLinha = String(lt.line || lt.barcode || '');
     db.prepare(`UPDATE ck_pedidos SET pagarme_order_id=?, pagarme_charge_id=?, status=?, pix_qr=?, pix_copia=?, pix_expira=?, boleto_url=?, boleto_linha=? WHERE id=?`)
       .run(ordId, String(ch.id || ''), statusNorm, pixUrl, pixCopia, pixExp, boletoUrl, boletoLinha, pedidoId);
+    try { _ckNotificar(pedidoId, prod, { slug: prod.slug, nome, email, telDig, metodo, valorFinal: _valorFinal, statusNorm, ordId, lt }); } catch { /* [+ck-notif 04/12] best-effort */ }
     if (statusNorm === 'paid') { try { _ckConceder(pedidoId); } catch { /* */ } try { _ckPagoExtras(pedidoId); } catch { /* */ } }
     return res.json({ ok: true, pedido: pedidoId, status: statusNorm, metodo, pix: { copia: pixCopia, qr_url: pixUrl, expira: pixExp }, boleto: { url: boletoUrl, linha: boletoLinha } });
   } catch (e: any) { return res.status(500).json({ ok: false, erro: String((e && e.message) || e).slice(0, 200) }); }
