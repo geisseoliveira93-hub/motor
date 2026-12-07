@@ -11066,6 +11066,18 @@ console.log('[etapa28] publicador na nuvem carregado (INERTE ate publicador_ativ
   // também vai pro pixel Meta, sem criar webhook novo na Guru/LastLink.
   capiHookPagamento = async (fonte, dados) => {
     const eventName = dados.evento || 'Purchase';
+    // [+afiliados-capi 07/12] ADD-ONLY: Purchase do produto "Afiliados com Proposito" vai pro pixel proprio
+    // (track_config projeto 'afiliados' -> 1577502844125749), nao pro pixel do teclado. Reusa capiPurchaseIsolado.
+    // Se a config 'afiliados' nao existir/estiver inativa, cai no fluxo normal abaixo.
+    try {
+      if (/afiliad/i.test(String(dados.produto || '') + ' ' + String(dados.produtoId || ''))) {
+        const _cfgAfil = trackLer('afiliados');
+        if (_cfgAfil && _cfgAfil.ativo !== 0 && _cfgAfil.meta_pixel_id) {
+          await capiPurchaseIsolado('afiliados', { email: dados.email, telefone: dados.telefone, valorCentavos: dados.valorCentavos, produto: dados.produto, eventId: (dados as any).pedido || undefined, fbclid: (dados as any).fbclid, externalId: dados.email || dados.telefone || null });
+          return;
+        }
+      }
+    } catch { /* se falhar, cai no fluxo normal (teclado) abaixo */ }
     // [#5 rastreio] Se houver config em track_config pro projeto, usa o servico /track
     // (Meta CAPI + GA4 juntos) e NAO cai no fluxo antigo de capi_pixels (evita envio duplo).
     try {
