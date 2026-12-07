@@ -4456,6 +4456,41 @@ try { _vendasReaisBackfill(); } catch { /* best-effort */ }
 // ============ fim [+vendas-reais] ============
 
 
+// [+bloqueio-reembolso 04/12 Ezequias] reembolso/estorno/chargeback/cancelado -> EXPIRA o acesso (reversivel, NAO apaga):
+//  (a) ACADEMIA: expira o acesso APENAS do(s) curso(s) do produto estornado (mapa academy_produto_curso + ck_produtos.academy_curso_id).
+//  (b) WEBINARIO Desafio/Saia das Tonicas (nao passa pela academia): cancela a inscricao no funil wbr -> para de mandar as aulas.
+function _bloquearPorReembolso(p: any): void {
+  try {
+    const pid = String((p && p.produtoId) || '').toLowerCase().trim();
+    const pnome = String((p && p.produtoNome) || '').toLowerCase().trim();
+    const email = String((p && p.email) || '').trim().toLowerCase();
+    const tel = String((p && p.telefone) || '').replace(/\D/g, '');
+    const ontem = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+    const cursos = new Set<string>();
+    try {
+      const maps = db.prepare(`SELECT match, curso_id FROM academy_produto_curso`).all() as any[];
+      for (const m of maps) { const k = String(m.match || '').toLowerCase().trim(); if (k && m.curso_id && (k === pid || k === pnome || (pnome && pnome.indexOf(k) >= 0))) cursos.add(String(m.curso_id)); }
+    } catch { /* */ }
+    try {
+      const cps = db.prepare(`SELECT nome, slug, academy_curso_id FROM ck_produtos WHERE academy_curso_id IS NOT NULL AND academy_curso_id <> ''`).all() as any[];
+      for (const c of cps) { const n = String(c.nome || '').toLowerCase().trim(); const s = String(c.slug || '').toLowerCase().trim(); if ((s && (s === pid || s === pnome)) || (n && pnome && (pnome === n || pnome.indexOf(n) >= 0))) cursos.add(String(c.academy_curso_id)); }
+    } catch { /* */ }
+    if (email && cursos.size) {
+      const al: any = db.prepare(`SELECT id FROM academy_matriculas WHERE lower(email)=?`).get(email);
+      if (al && al.id) {
+        for (const cid of cursos) {
+          try { const r: any = db.prepare(`UPDATE academy_acesso SET validade=? WHERE aluno_id=? AND alvo_tipo='curso' AND alvo_id=? AND (validade='vitalicio' OR validade >= ?)`).run(ontem, al.id, cid, ontem); if (r && r.changes) { try { _acLog(al.id, 'acesso_revogado_reembolso', cid); } catch { /* */ } } } catch { /* */ }
+        }
+      }
+    }
+    try {
+      if (tel && /guia do zero de baixo|saia das t|desafio.*baixo/.test(pnome)) {
+        db.prepare(`UPDATE wbr_inscritos SET status='cancelado' WHERE funil='saia-das-tonicas-baixo' AND status<>'cancelado' AND telefone LIKE ?`).run('%' + tel.slice(-8) + '%');
+      }
+    } catch { /* */ }
+  } catch { /* [+bloqueio-reembolso] best-effort: nunca quebra o webhook */ }
+}
+
 app.post('/webhook/payment/:provider', async (req, res) => {
   try {
     const provider = String(req.params.provider || '').toLowerCase();
@@ -4697,6 +4732,7 @@ app.post('/webhook/payment/:provider', async (req, res) => {
         await rodarAutomacoes(projeto, 'pagamento_perdido', { contatoId: cid, telefone: p.telefone, nome: p.nome }).catch(() => {});
       } else if (categoria === 'reembolso') {
         aplicarTag(projeto, cid, 'reembolso'); // sem mensagem automática
+        try { _bloquearPorReembolso(p); } catch { /* [+bloqueio-reembolso 04/12] best-effort */ }
       }
     }
     res.json({ ok: true, projeto, status: p.status, categoria });
