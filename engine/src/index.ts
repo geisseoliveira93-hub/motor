@@ -1455,6 +1455,7 @@ app.use((req, res, next) => {
   // Rotas PÚBLICAS da V4: páginas (/p/:slug), formulários (/f/:id) e recebimento de eventos
   // (/receive/:token, validado pelo token na URL). O resto continua exigindo a x-api-key.
   if (req.path.startsWith('/p/')) return next();
+  if (req.path.startsWith('/2/')) return next(); // [+links-antigos-2 07/12] links antigos da Sellflux (/2/:slug) -> redireciona pra /p/:slug
   if (req.path.startsWith('/f/')) return next();
   if (req.path.startsWith('/receive/')) return next();
   if (req.path.startsWith('/q/')) return next(); // Etapa 9: quiz multi-passos publico
@@ -3167,6 +3168,24 @@ app.get('/p/:slug', (req, res) => {
     return res.type('html').send(_injetarBannerLgpd(_injetarTrackPagina(_wrapPagina(_htmlEs, p), 'bajista')));
   }
   res.type('html').send(_injetarBannerLgpd(_injetarTrackPagina(_wrapPagina(String(p.html || ''), p), p.projeto)));
+});
+// [+links-antigos-2 07/12] Links ANTIGOS da Sellflux no formato /2/<slug> (ex.: a tela final dos vídeos do YouTube
+// aponta pra teclado.melodiaseriffs.com.br/2/combo-200-cifras-promocional) davam {"erro":"sem_autorizacao"}.
+// Agora redireciona pra página equivalente do motor (/p/<slug>). O combo promocional (link universal dos 4 canais)
+// vai pra página "escolha seu instrumento" (/p/combo-cifras) quando ela estiver publicada.
+app.get('/2/:slug', (req: any, res: any) => {
+  const _naoAchou = () => res.status(404).type('html').send('<!doctype html><meta charset="utf-8"><h1>Pagina nao encontrada</h1>');
+  try {
+    const _slug = String(req.params.slug || '').toLowerCase();
+    const _qs = String(req.url || '').includes('?') ? String(req.url).slice(String(req.url).indexOf('?')) : '';
+    if (_slug === 'combo-200-cifras-promocional') {
+      const _novo = db.prepare(`SELECT slug FROM paginas WHERE slug=? AND publicada=1`).get('combo-cifras') as any;
+      if (_novo) return res.redirect(302, '/p/combo-cifras' + _qs);
+    }
+    const _p = db.prepare(`SELECT slug FROM paginas WHERE slug=? AND publicada=1`).get(_slug) as any;
+    if (_p) return res.redirect(302, '/p/' + encodeURIComponent(String(_p.slug)) + _qs);
+    return _naoAchou();
+  } catch { return _naoAchou(); }
 });
 
 // ============================================================================
@@ -10343,6 +10362,34 @@ async function pbPostarItem(item: any): Promise<void> {
       const _tplSocial = _cNuvem && _cNuvem.descricao_social_template ? String(_cNuvem.descricao_social_template).trim() : '';
       if (_tplSocial) captionSocial = _tplSocial;
     } catch { /* mantém o fallback antigo */ }
+  }
+  // [+comunidade-instrumento 07/12] A Comunidade da Harpa posta os MESMOS vídeos dos canais de Teclado/Baixo/Violão.
+  // Descobre o instrumento do item (1º pelo nome "TECLADO — ...", senão achando o mesmo arquivo/título na fila de
+  // UM único canal de instrumento) e usa as descrições (YouTube + social) do canal daquele instrumento.
+  // Se não achar (podcast, história da música, sem nome) fica a descrição geral da própria Comunidade.
+  if (canalId === 'comunidade' && !String(item.descricao || '').trim() && !String(item.descricao_social || '').trim()) {
+    try {
+      let _instr = '';
+      const _seg = String(item.onedrive_ref || '').split('/').pop() || '';
+      const _base = _seg.replace(/\.[a-z0-9]{2,4}$/i, '').trim();
+      for (const _s of [String(item.titulo || ''), _base]) {
+        const _m = String(_s).trim().match(/^(teclado|baixo|viol[aã]o)\b/i);
+        if (_m) { const _w = _m[1].toLowerCase(); _instr = _w.startsWith('viol') ? 'violao' : _w; break; }
+      }
+      if (!_instr) {
+        const _tit = String(item.titulo || '').trim();
+        const _rows = db.prepare(`SELECT DISTINCT canal_id FROM fila_publicacao WHERE canal_id IN ('teclado','baixo','violao') AND ((? <> '' AND trim(COALESCE(titulo,''))=?) OR (? <> '' AND onedrive_ref LIKE ?))`).all(_tit, _tit, _seg, '%/' + _seg) as any[];
+        if (_rows.length === 1) _instr = String(_rows[0].canal_id || '');
+      }
+      if (_instr) {
+        const _ci = pbCanal(_instr);
+        const _yt = _ci && _ci.descricao_template ? String(_ci.descricao_template).trim() : '';
+        const _so = _ci && _ci.descricao_social_template ? String(_ci.descricao_social_template).trim() : '';
+        if (_yt) descYt = _yt;
+        if (_so) captionSocial = _so;
+        try { console.log(`[pub] comunidade ${item.id}: instrumento=${_instr} -> descricao do canal ${_instr}`); } catch { /* */ }
+      }
+    } catch { /* mantém a descrição geral da Comunidade */ }
   }
   const ehVertical = (formato === 'vertical' || formato === 'reels' || formato === 'stories');
 
