@@ -10324,7 +10324,16 @@ async function pbPostarItem(item: any): Promise<void> {
 
   const formato = String(item.formato || 'vertical');
   const titulo = item.titulo || (item.arquivo_nome ? item.arquivo_nome.replace(/\.[^.]+$/, '') : 'Sem título');
-  const descYt = item.descricao || '';
+  let descYt = item.descricao || '';
+  // [+desc-yt-nuvem 07/12] Se o item veio SEM descrição própria, usa o template do YouTube do canal
+  // (descricao_template) — igual a legenda social acima. Antes o YouTube saía com a descrição VAZIA.
+  if (!String(descYt).trim()) {
+    try {
+      const _cYt = pbCanal(canalId);
+      const _tplYt = _cYt && _cYt.descricao_template ? String(_cYt.descricao_template).trim() : '';
+      if (_tplYt) descYt = _tplYt;
+    } catch { /* mantém vazio (comportamento antigo) */ }
+  }
   let captionSocial = item.descricao_social || item.descricao || '';
   // [+legenda-social-nuvem 29/10] Se o item veio SEM legenda própria, usa o template social do canal
   // (descricao_social_template) — igual o app faz no IG/FB/TikTok. Corrige os posts que saíam sem legenda.
