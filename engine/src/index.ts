@@ -14853,6 +14853,16 @@ const _acCursoInst = (curso: any): string => {
   if (/\bteclado\b|\bpiano\b/.test(s)) return 'teclado';
   if (/\bviol[ãa]o\b|\bguitarra\b/.test(s)) return 'violao';
   if (/\bbaixo\b|\bcontra-?baixo\b/.test(s)) return 'baixo';
+  try { // [+inst-por-vitrine 07/12] nome do curso nao diz o instrumento -> resolve pela vitrine
+    const vid = String(curso && curso.vitrine_id || '');
+    if (vid) {
+      const v = db.prepare(`SELECT nome FROM academy_vitrines WHERE id=?`).get(vid) as any;
+      const vn = String(v && v.nome || '').toLowerCase();
+      if (/\bteclado\b|\bpiano\b/.test(vn)) return 'teclado';
+      if (/\bviol[ãa]o\b|\bguitarra\b/.test(vn)) return 'violao';
+      if (/\bbaixo\b|\bcontra-?baixo\b/.test(vn)) return 'baixo';
+    }
+  } catch { /* */ }
   return '';
 };
 // instrumentos cuja IA de CONVERSA já existe (hoje só teclado = app.html; adicionar 'violao'/'baixo' quando o chat deles for ao ar)
@@ -17578,7 +17588,8 @@ try { db.exec(`CREATE TABLE IF NOT EXISTS academy_acesso_lock ( chave TEXT PRIMA
 const _ACESSO_ACADEMY_MSG: any[] = [
   { match: /baixista\s*pr/i, curso: '42825fe8-0b6a-464a-b7c7-1b98048571ff', produto_nome: 'Método Baixista Pró',
     projeto: 'baixo', instancia: 'Baixo', emoji: '🎸',
-    video: 'https://motor.melodiaseriffs.com.br/media/academy/tutorial-baixista-pro.mp4' },
+    video: 'https://motor.melodiaseriffs.com.br/media/academy/tutorial-baixista-pro.mp4',
+    grupo: 'https://chat.whatsapp.com/IgtKeUcgDfT8AHtluJev3H' },
   // extensivel: 1 linha por produto low-ticket que tenha curso na Academia + mensagem/video prontos.
 ];
 const _acAcessoMsgTexto = (m: any, nome: string, email: string, link: string): string =>
@@ -17595,6 +17606,8 @@ const _acAcessoMsgEmailHtml = (m: any, nome: string, email: string, link: string
   + `<p>Se preferir entrar pelo site:<br>🌐 <b>Site:</b> areadoaluno.melodiaseriffs.com.br<br>📧 <b>E-mail:</b> ${email}<br>🔑 <b>Senha:</b> melodias123</p>`
   + `<p>📲 <b>Tutorial:</b> <a href="${link}">clique aqui e acesse sua área</a> — lá dentro é só seguir o passo a passo.</p>`
   + `<p style="color:#777;font-size:13px">Qualquer dúvida, é só responder este e-mail. 🙏</p></div>`;
+const _acGrupoTexto = (m: any, nome: string): string =>
+  `Ô${nome ? ' ' + nome : ''}, mais uma coisa boa! 🎁 Além do seu curso, a gente tem um grupo no WhatsApp só com *aulas gratuitas* de baixo gospel — dicas e exercícios novos toda semana. Entra lá pra não perder nada 👉 ${m.grupo} 🙌`;
 const _acAcessoNaVenda = (p: any, b: any, provider: string): void => {
   try {
     if (pubFlag('acesso_academy_msg_ativo', '0') !== '1') return;   // INERTE ate ligar o flag
@@ -17621,6 +17634,7 @@ const _acAcessoNaVenda = (p: any, b: any, provider: string): void => {
           if (m.video) { _pTxt.then(() => enviarMidia(m.projeto as any, String(p.telefone), 'video', m.video, 'Tutorial de acesso', m.instancia)).catch(() => {}); }
           else { _pTxt.catch(() => {}); }
         } catch { /* */ }
+        if (m.grupo) { try { setTimeout(() => { enviarTexto(m.projeto as any, String(p.telefone), _acGrupoTexto(m, nome), m.instancia).catch(() => {}); }, 6000); } catch { /* [+grupo-aulas-gratis 07/12] link do grupo junto com o acesso, sem delay */ } }
       }
       try { _emailFilaEnfileirar(m.projeto, email, 'Seu acesso ao ' + m.produto_nome + ' — Melodias e Riffs', _acAcessoMsgEmailHtml(m, nome, email, link)); } catch { /* */ }
       try { db.prepare(`INSERT INTO academy_envio_acesso (id,email,curso_id,canal,criado_em) VALUES (?,?,?,?,?)`).run(randomUUID(), email, m.curso, ((p && p.telefone) ? 'wa+email' : 'email'), agora()); } catch { /* */ }
