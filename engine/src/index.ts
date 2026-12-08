@@ -1305,6 +1305,7 @@ function preencheNome(tpl: string, nome?: string, opts?: OpcoesNome): string {
 
 // ----------------------- API HTTP -----------------------
 const app = express();
+app.use(['/area/adm/banner-home', '/area/adm/curso-banner'], express.json({ limit: '30mb' })); // [+banner-upload-limit 08/12] imagens base64 do "Trocar banner" (home+curso) passavam de 2mb -> 413; parser dedicado maior ANTES do global (req._body faz o global pular)
 app.use(express.json({ limit: '2mb' }));
 app.use(express.urlencoded({ extended: true, limit: '2mb' })); // [MCP OAuth] parse form-urlencoded (token/authorize)
 // aceita CSV cru no corpo (pra importação em massa de leads da SellFlux)
