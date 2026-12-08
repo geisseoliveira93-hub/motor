@@ -1486,6 +1486,7 @@ app.use((req, res, next) => {
   if (req.path.startsWith('/c/')) return next();      // [#13 convite] pagina publica do convite (o aluno ve e agenda)
   if (req.path.startsWith('/c-api/')) return next();  // [#13 convite] API publica do convite (agendamento, sem x-api-key)
   if (req.path.startsWith('/pay/')) return next();      // [+checkout-proprio 11/11] pagina/cobranca publica do checkout proprio
+  if (req.path.startsWith('/a/') || req.path.startsWith('/afiliado/')) return next(); // [+afiliados 07/12] link do afiliado (/a/:codigo/:chave) + painel do afiliado (token proprio)
   if (req.path === '/mcp' || req.path.startsWith('/mcp/')) return next(); // [MCP] endpoint remoto: auth propria (MCP_API_KEY)
   if (req.path.startsWith('/.well-known/oauth')) return next(); // [MCP OAuth] metadata de descoberta
   if (req.path.startsWith('/oauth/')) return next(); // [MCP OAuth] authorize/token/register (gate pela MCP_API_KEY)
@@ -20051,6 +20052,7 @@ function _ckPagoExtras(pedidoId: string): void {
   try {
     const pd = db.prepare(`SELECT * FROM ck_pedidos WHERE id=?`).get(pedidoId) as any;
     if (!pd) return;
+    try { _afNaVenda(pedidoId); } catch { /* [+afiliados 07/12] comissao/carteira do afiliado (idempotente) */ }
     // (a) cupom: conta 1 uso quando o pedido virou pago
     if (pd.cupom) { try { db.prepare(`UPDATE ck_cupons SET usos=usos+1 WHERE upper(codigo)=? AND NOT EXISTS (SELECT 1 FROM academy_envio_acesso WHERE email=? AND curso_id=?)`).run(String(pd.cupom).toUpperCase(), String(pd.email || '').toLowerCase(), 'ckcupom:' + pedidoId); } catch { /* */ } try { db.prepare(`INSERT INTO academy_envio_acesso (id,email,curso_id,canal,criado_em) VALUES (?,?,?,?,?)`).run(randomUUID(), String(pd.email || '').toLowerCase(), 'ckcupom:' + pedidoId, 'cupom', agora()); } catch { /* */ } }
     // (b) order bumps: libera o curso de CADA produto-bump comprado pro mesmo aluno/e-mail
@@ -20071,6 +20073,356 @@ function _ckPagoExtras(pedidoId: string): void {
     }
   } catch { /* best-effort */ }
 }
+
+// =====================================================================================================
+// [+afiliados 07/12 Ezequias] FORMAÇÃO AFILIADOS COM PROPÓSITO — rastreamento de afiliados no checkout próprio.
+// ADD-ONLY. Tudo best-effort: NUNCA quebra o checkout nem a entrega. Liga/desliga em pub_kv 'af_ativo' (padrão '1').
+//  1) Quem compra a Formação (slugs em pub_kv 'af_formacao_slugs', padrão ["afiliados"]) vira afiliado: ganha um
+//     código (ex.: ana7k) + painel próprio, e recebe os links por WhatsApp + e-mail.
+//  2) Link do afiliado: https://pay.melodiaseriffs.com.br/a/<codigo>/<chave> -> conta o clique, grava o cookie mr_af
+//     (domínio .melodiaseriffs.com.br, 90 dias) e redireciona pra página/checkout do produto.
+//  3) No /pay/:slug/cobrar o pedido guarda o afiliado (cookie mr_af, body.ref ou ?ref= da página).
+//  4) Pedido PAGO: o cliente entra na CARTEIRA do afiliado (e-mail/telefone; o 1º afiliado fica com ele enquanto
+//     tiver acesso). Comissão: produtos da lista 'af_divulgar' = pct do item (100%); o resto = 'af_pct_padrao' (10%),
+//     sobre o preço à vista (sem juros; menos cupom). Compra no próprio link não conta.
+//  5) Comissão nasce "aguardando" e vira "liberada" depois de 'af_dias_garantia' (7) dias se o pedido não foi
+//     estornado (confere na Pagar.me). Ezequias paga por Pix e marca "paga" (manual, como ele pediu).
+// =====================================================================================================
+try {
+  db.exec(`CREATE TABLE IF NOT EXISTS af_afiliados (
+    id TEXT PRIMARY KEY, codigo TEXT UNIQUE, token TEXT, nome TEXT, email TEXT, telefone TEXT, aluno_id TEXT,
+    ativo INTEGER DEFAULT 1, valido_ate TEXT, origem TEXT, pix TEXT, criado_em TEXT, atualizado_em TEXT
+  )`);
+  db.exec(`CREATE TABLE IF NOT EXISTS af_clientes (
+    id TEXT PRIMARY KEY, afiliado_id TEXT, email TEXT, telefone TEXT, pedido_origem TEXT, criado_em TEXT
+  )`);
+  db.exec(`CREATE INDEX IF NOT EXISTS ix_afcli_email ON af_clientes(email)`);
+  db.exec(`CREATE TABLE IF NOT EXISTS af_cliques ( id TEXT PRIMARY KEY, afiliado_id TEXT, chave TEXT, criado_em TEXT )`);
+  db.exec(`CREATE TABLE IF NOT EXISTS af_comissoes (
+    id TEXT PRIMARY KEY, chave TEXT UNIQUE, afiliado_id TEXT, pedido_id TEXT, produto_slug TEXT, produto_nome TEXT,
+    cliente_nome TEXT, cliente_email TEXT, cliente_telefone TEXT, base_centavos INTEGER DEFAULT 0, pct REAL DEFAULT 0,
+    comissao_centavos INTEGER DEFAULT 0, tipo TEXT, status TEXT DEFAULT 'aguardando', libera_em TEXT, pago_em TEXT,
+    obs TEXT, criado_em TEXT
+  )`);
+} catch (e) { console.error('[afiliados] schema erro (ignorado):', e); }
+try { db.exec(`ALTER TABLE ck_pedidos ADD COLUMN afiliado_ref TEXT`); } catch { /* ja existe */ }
+
+const _AF_DOMINIO = 'https://pay.melodiaseriffs.com.br';
+function _afCfgJson(chave: string, padrao: any): any { try { const v = pubFlag(chave, ''); return v ? JSON.parse(v) : padrao; } catch { return padrao; } }
+function _afAtivoSistema(): boolean { return pubFlag('af_ativo', '1') === '1'; }
+function _afSoDig(t: any): string { return String(t || '').replace(/\D/g, ''); }
+function _afTelChave(t: any): string { const d = _afSoDig(t); return d.length >= 8 ? d.slice(-8) : ''; } // últimos 8 dígitos (ignora 55/DDD/9)
+function _afValido(af: any): boolean {
+  if (!af || Number(af.ativo) !== 1) return false;
+  const v = String(af.valido_ate || '');
+  if (!v || v === 'vitalicio') return true;
+  return v >= new Date().toISOString().slice(0, 10);
+}
+function _afDivulgar(): any[] { const l = _afCfgJson('af_divulgar', []); return Array.isArray(l) ? l : []; }
+function _afNovoCodigo(nome: string): string {
+  const base = (String(nome || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().split(/\s+/)[0] || 'af').replace(/[^a-z0-9]/g, '').slice(0, 10) || 'af';
+  for (let i = 0; i < 30; i++) {
+    const cod = base + Math.random().toString(36).replace(/[^a-z0-9]/g, '').slice(0, 3);
+    const ja = db.prepare(`SELECT 1 FROM af_afiliados WHERE codigo=?`).get(cod);
+    if (!ja) return cod;
+  }
+  return base + randomUUID().slice(0, 6);
+}
+function _afPorCodigo(cod: any): any { try { const c = String(cod || '').trim().toLowerCase(); if (!/^[a-z0-9]{3,20}$/.test(c)) return null; return db.prepare(`SELECT * FROM af_afiliados WHERE codigo=?`).get(c) as any; } catch { return null; } }
+function _afLinks(af: any): any[] {
+  return _afDivulgar().filter((d: any) => d && d.chave).map((d: any) => ({ chave: String(d.chave), nome: String(d.nome || d.chave), pct: Number(d.pct != null ? d.pct : 100), preco: String(d.preco || ''), url: _AF_DOMINIO + '/a/' + af.codigo + '/' + String(d.chave) }));
+}
+function _afPainelUrl(af: any): string { return _AF_DOMINIO + '/afiliado/' + af.codigo + '?t=' + af.token; }
+// cria (ou renova) o afiliado. Idempotente por e-mail. Devolve { af, novo }.
+function _afCriarOuRenovar(d: any): any {
+  const email = String(d.email || '').trim().toLowerCase();
+  if (!email) return { af: null, novo: false };
+  let af = db.prepare(`SELECT * FROM af_afiliados WHERE lower(email)=?`).get(email) as any;
+  const validade = String(d.validade || 'vitalicio');
+  if (af) {
+    // renovação: estende a validade se a nova for maior (ou vitalícia); reativa.
+    let nv = String(af.valido_ate || '');
+    if (validade === 'vitalicio' || !nv || (nv !== 'vitalicio' && validade > nv)) nv = validade;
+    db.prepare(`UPDATE af_afiliados SET ativo=1, valido_ate=?, telefone=COALESCE(NULLIF(telefone,''),?), nome=COALESCE(NULLIF(nome,''),?), aluno_id=COALESCE(aluno_id,?), atualizado_em=? WHERE id=?`)
+      .run(nv, _afSoDig(d.telefone), String(d.nome || ''), d.aluno_id || null, agora(), af.id);
+    return { af: db.prepare(`SELECT * FROM af_afiliados WHERE id=?`).get(af.id), novo: false };
+  }
+  const id = randomUUID();
+  db.prepare(`INSERT INTO af_afiliados (id,codigo,token,nome,email,telefone,aluno_id,ativo,valido_ate,origem,criado_em,atualizado_em) VALUES (?,?,?,?,?,?,?,1,?,?,?,?)`)
+    .run(id, _afNovoCodigo(String(d.nome || email)), randomUUID().replace(/-/g, '').slice(0, 20), String(d.nome || ''), email, _afSoDig(d.telefone), d.aluno_id || null, validade, String(d.origem || ''), agora(), agora());
+  af = db.prepare(`SELECT * FROM af_afiliados WHERE id=?`).get(id);
+  return { af, novo: true };
+}
+function _afMsgBoasVindas(af: any): string {
+  const nome = _primeiroNomeBonito(String(af.nome || ''));
+  const links = _afLinks(af);
+  const blocoLinks = links.length
+    ? links.map((l: any) => '👉 *' + l.nome + '*' + (l.preco ? (' (' + l.preco + ')') : '') + ' — comissão de ' + l.pct + '%\n' + l.url).join('\n\n')
+    : '(seus links aparecem no seu painel assim que os produtos forem liberados)';
+  const tpl = pubFlag('af_msg_boasvindas', '');
+  if (tpl) return tpl.replace(/\{nome\}/g, nome).replace(/\{links\}/g, blocoLinks).replace(/\{painel\}/g, _afPainelUrl(af)).replace(/\{codigo\}/g, af.codigo);
+  return (nome ? ('🎉 ' + nome + ', seu') : '🎉 Seu') + ' acesso de *Afiliado com Propósito* está ativo!\n\n'
+    + 'Estes são os seus links exclusivos. Toda venda feita por eles fica registrada no seu nome:\n\n' + blocoLinks + '\n\n'
+    + 'E se a pessoa que você indicou comprar um curso completo depois, você ainda ganha *' + pubFlag('af_pct_padrao', '10') + '%* 🙌\n\n'
+    + '📊 Acompanhe seus cliques, vendas e comissões (e cadastre a sua chave Pix) aqui:\n' + _afPainelUrl(af) + '\n\n'
+    + 'As comissões são liberadas depois dos ' + pubFlag('af_dias_garantia', '7') + ' dias de garantia e o pagamento é feito por Pix.\nDeus abençoe! 🙏';
+}
+function _afEnviarBoasVindas(af: any, projeto?: string, instancia?: string): void {
+  try {
+    const txt = _afMsgBoasVindas(af);
+    let tel = _afSoDig(af.telefone); if (tel.length === 10 || tel.length === 11) tel = '55' + tel;
+    const proj = String(projeto || pubFlag('af_projeto', 'teclado'));
+    const inst = String(instancia || pubFlag('af_instancia', '')) || undefined;
+    if (tel) { try { enfileirarFluxo(proj as any, tel, [{ tipo: 'texto', texto: txt, delaySegundos: 90 }], String(af.nome || ''), undefined, inst, 'afiliado-boasvindas'); } catch { /* */ } }
+    if (af.email) { try { _emailFilaEnfileirar(proj, String(af.email), 'Seus links de Afiliado com Propósito', '<div style="font-family:system-ui,Arial,sans-serif;font-size:15px;line-height:1.7;color:#222;white-space:pre-wrap">' + txt.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/\*/g, '') + '</div>'); } catch { /* */ } }
+  } catch { /* best-effort */ }
+}
+function _afLerCookie(req: any, nome: string): string {
+  try { const raw = String((req && req.headers && req.headers.cookie) || ''); const m = raw.match(new RegExp('(?:^|;\\s*)' + nome + '=([^;]+)')); return m ? decodeURIComponent(m[1]) : ''; } catch { return ''; }
+}
+// chamado no /pay/:slug/cobrar logo depois de criar o pedido: guarda o afiliado (cookie > body.ref > ?ref= da página)
+function _afMarcarPedido(pedidoId: string, req: any): void {
+  try {
+    if (!_afAtivoSistema()) return;
+    let cod = _afLerCookie(req, 'mr_af');
+    if (!cod) cod = String((req && req.body && req.body.ref) || '');
+    if (!cod) { try { const rf = String((req && req.headers && (req.headers.referer || req.headers.referrer)) || ''); const m = rf.match(/[?&]ref=([a-z0-9]{3,20})/i); if (m) cod = m[1]; } catch { /* */ } }
+    const af = _afPorCodigo(cod);
+    if (af) db.prepare(`UPDATE ck_pedidos SET afiliado_ref=? WHERE id=?`).run(af.codigo, pedidoId);
+  } catch { /* best-effort */ }
+}
+// chamado quando o pedido fica PAGO (dentro do _ckPagoExtras: roda no cartão na hora E no webhook; idempotente)
+function _afNaVenda(pedidoId: string): void {
+  try {
+    if (!_afAtivoSistema()) return;
+    const pd = db.prepare(`SELECT * FROM ck_pedidos WHERE id=?`).get(pedidoId) as any;
+    if (!pd || String(pd.status) !== 'paid') return;
+    const prod = db.prepare(`SELECT * FROM ck_produtos WHERE id=?`).get(pd.produto_id) as any;
+    if (!prod) return;
+    const email = String(pd.email || '').trim().toLowerCase();
+    const telK = _afTelChave(pd.telefone);
+    // (1) comprou a FORMAÇÃO -> vira afiliado (ou renova)
+    const formSlugs: string[] = (_afCfgJson('af_formacao_slugs', ['afiliados']) || []).map((s: any) => String(s));
+    if (formSlugs.indexOf(String(prod.slug)) >= 0) {
+      const dedup = 'afform:' + pedidoId;
+      try { const g: any = db.prepare(`INSERT OR IGNORE INTO ck_entregue_msg (chave, criado_em) VALUES (?,?)`).run(dedup, agora()); if (!g || g.changes === 0) return; } catch { /* */ }
+      let alId: any = null; try { const al = db.prepare(`SELECT id FROM academy_matriculas WHERE lower(email)=?`).get(email) as any; alId = al && al.id; } catch { /* */ }
+      const r = _afCriarOuRenovar({ nome: pd.nome, email, telefone: pd.telefone, aluno_id: alId, validade: _ckValidade(prod.validade || '1ano'), origem: 'checkout:' + prod.slug });
+      if (r && r.af) _afEnviarBoasVindas(r.af, String(prod.projeto || ''), String(prod.instancia || ''));
+      return;
+    }
+    // (2) venda comum: acha o dono (carteira primeiro; senão o afiliado do link)
+    let dono: any = null, tipo = 'indicacao', cart: any = null;
+    try {
+      const cands = db.prepare(`SELECT * FROM af_clientes WHERE (email<>'' AND email=?) OR (telefone<>'' AND telefone=?) ORDER BY criado_em ASC`).all(email, telK) as any[];
+      for (const c of cands) { const a = db.prepare(`SELECT * FROM af_afiliados WHERE id=?`).get(c.afiliado_id) as any; if (_afValido(a)) { cart = c; dono = a; tipo = 'carteira'; break; } }
+    } catch { /* */ }
+    if (!dono) { const ar = _afPorCodigo(pd.afiliado_ref); if (_afValido(ar)) dono = ar; }
+    if (!dono) return;
+    // compra no próprio link não conta
+    if ((email && String(dono.email || '').toLowerCase() === email) || (telK && _afTelChave(dono.telefone) === telK)) return;
+    if (!cart) { try { db.prepare(`INSERT INTO af_clientes (id,afiliado_id,email,telefone,pedido_origem,criado_em) VALUES (?,?,?,?,?,?)`).run(randomUUID(), dono.id, email, telK, pedidoId, agora()); } catch { /* */ } }
+    // itens: produto principal + order bumps (cada um com a sua %)
+    const div = _afDivulgar(); const pctPad = Number(pubFlag('af_pct_padrao', '10')) || 10;
+    const pctDe = (slug: string) => { const d = div.find((x: any) => x && String(x.slug || '') === slug); return d ? Number(d.pct != null ? d.pct : 100) : pctPad; };
+    const itens: any[] = [{ slug: String(prod.slug), nome: String(prod.nome || ''), base: Math.max(0, Number(prod.preco_centavos || 0) - Number(pd.desconto_centavos || 0)) }];
+    let bs: string[] = []; try { bs = JSON.parse(pd.bumps_json || '[]'); } catch { bs = []; }
+    for (const s of (Array.isArray(bs) ? bs : [])) { try { const bp = db.prepare(`SELECT slug,nome,preco_centavos FROM ck_produtos WHERE slug=?`).get(String(s)) as any; if (bp) itens.push({ slug: String(bp.slug), nome: String(bp.nome || ''), base: Number(bp.preco_centavos || 0) }); } catch { /* */ } }
+    const libera = new Date(Date.now() + (Number(pubFlag('af_dias_garantia', '7')) || 7) * 86400000).toISOString();
+    for (const it of itens) {
+      const pct = pctDe(it.slug); const com = Math.round(it.base * pct / 100);
+      if (com <= 0) continue;
+      try {
+        db.prepare(`INSERT OR IGNORE INTO af_comissoes (id,chave,afiliado_id,pedido_id,produto_slug,produto_nome,cliente_nome,cliente_email,cliente_telefone,base_centavos,pct,comissao_centavos,tipo,status,libera_em,criado_em) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+          .run(randomUUID(), pedidoId + ':' + it.slug, dono.id, pedidoId, it.slug, it.nome, String(pd.nome || ''), email, _afSoDig(pd.telefone), it.base, pct, com, tipo, 'aguardando', libera, agora());
+      } catch { /* */ }
+    }
+    if (pubFlag('af_avisar_venda', '0') === '1') {
+      try { let tel = _afSoDig(dono.telefone); if (tel.length === 10 || tel.length === 11) tel = '55' + tel; if (tel) enfileirarFluxo(pubFlag('af_projeto', 'teclado') as any, tel, [{ tipo: 'texto', texto: '🎉 Nova venda pelo seu link de afiliado: *' + String(prod.nome || '') + '*! A comissão aparece no seu painel:\n' + _afPainelUrl(dono), delaySegundos: 30 }], String(dono.nome || ''), undefined, pubFlag('af_instancia', '') || undefined, 'afiliado-venda'); } catch { /* */ }
+    }
+  } catch { /* best-effort total */ }
+}
+// libera (ou cancela) as comissões vencidas da garantia. Confere o pedido na Pagar.me antes de liberar.
+async function _afTickGarantia(): Promise<void> {
+  try {
+    if (!_afAtivoSistema()) return;
+    const venc = db.prepare(`SELECT c.*, p.pagarme_order_id AS ord, p.status AS pst FROM af_comissoes c LEFT JOIN ck_pedidos p ON p.id=c.pedido_id WHERE c.status='aguardando' AND c.libera_em <= ? LIMIT 25`).all(agora()) as any[];
+    for (const c of venc) {
+      let novo = 'liberada', obs = '';
+      try {
+        if (c.pst && String(c.pst) !== 'paid') { novo = 'cancelada'; obs = 'pedido ' + c.pst; }
+        else if (c.ord) {
+          const j = await _ckPagarme('/orders/' + encodeURIComponent(String(c.ord)), 'GET', null);
+          const st = String((j && j.status) || '').toLowerCase();
+          const chs = ((j && j.charges) || []).map((x: any) => String((x && x.status) || '').toLowerCase());
+          if (/refund|cancel|fail|chargeback/.test(st) || chs.some((s: string) => /refund|cancel|chargeback/.test(s))) { novo = 'cancelada'; obs = 'estornado/cancelado na Pagar.me (' + (st || chs.join(',')) + ')'; }
+        }
+      } catch { continue; } // se a Pagar.me falhar, tenta no próximo ciclo
+      try { db.prepare(`UPDATE af_comissoes SET status=?, obs=COALESCE(NULLIF(?,''),obs) WHERE id=? AND status='aguardando'`).run(novo, obs, c.id); } catch { /* */ }
+    }
+  } catch { /* best-effort */ }
+}
+setInterval(() => { _afTickGarantia().catch(() => {}); }, 30 * 60 * 1000);
+setTimeout(() => { _afTickGarantia().catch(() => {}); }, 90 * 1000);
+
+function _afBRL(c: any): string { return 'R$ ' + (Number(c || 0) / 100).toFixed(2).replace('.', ','); }
+function _afEsc(s: any): string { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+function _afResumo(afId: string): any {
+  const r: any = { cliques: 0, vendas: 0, aguardando: 0, liberada: 0, paga: 0, cancelada: 0, clientes: 0 };
+  try { r.cliques = (db.prepare(`SELECT COUNT(*) n FROM af_cliques WHERE afiliado_id=?`).get(afId) as any).n || 0; } catch { /* */ }
+  try { r.clientes = (db.prepare(`SELECT COUNT(*) n FROM af_clientes WHERE afiliado_id=?`).get(afId) as any).n || 0; } catch { /* */ }
+  try { r.vendas = (db.prepare(`SELECT COUNT(DISTINCT pedido_id) n FROM af_comissoes WHERE afiliado_id=? AND status<>'cancelada'`).get(afId) as any).n || 0; } catch { /* */ }
+  try { for (const x of db.prepare(`SELECT status, SUM(comissao_centavos) s FROM af_comissoes WHERE afiliado_id=? GROUP BY status`).all(afId) as any[]) r[String(x.status)] = Number(x.s || 0); } catch { /* */ }
+  return r;
+}
+
+// ---------- PÚBLICO: link do afiliado ----------
+app.get('/a/:codigo/:chave', (req: any, res: any) => {
+  try {
+    const chave = String(req.params.chave || '').toLowerCase();
+    const d = _afDivulgar().find((x: any) => x && String(x.chave || '').toLowerCase() === chave);
+    let destino = d && d.destino ? String(d.destino) : '';
+    if (!destino) { try { const p = db.prepare(`SELECT slug FROM ck_produtos WHERE slug=? AND ativo=1`).get(chave) as any; if (p) destino = _AF_DOMINIO + '/' + p.slug; } catch { /* */ } }
+    if (!destino) destino = 'https://melodiaseriffs.com.br';
+    const af = _afAtivoSistema() ? _afPorCodigo(req.params.codigo) : null;
+    if (af && _afValido(af)) {
+      const dias = Number(pubFlag('af_cookie_dias', '90')) || 90;
+      res.setHeader('Set-Cookie', 'mr_af=' + encodeURIComponent(af.codigo) + '; Max-Age=' + (dias * 86400) + '; Path=/; Domain=.melodiaseriffs.com.br; SameSite=Lax; Secure');
+      try { db.prepare(`INSERT INTO af_cliques (id,afiliado_id,chave,criado_em) VALUES (?,?,?,?)`).run(randomUUID(), af.id, chave, agora()); } catch { /* */ }
+      destino += (destino.indexOf('?') >= 0 ? '&' : '?') + 'ref=' + encodeURIComponent(af.codigo);
+    }
+    return res.redirect(302, destino);
+  } catch { return res.redirect(302, 'https://melodiaseriffs.com.br'); }
+});
+
+// ---------- PÚBLICO: painel do afiliado (código + token) ----------
+function _afPaginaPainel(af: any): string {
+  const r = _afResumo(af.id); const links = _afLinks(af);
+  const coms = db.prepare(`SELECT * FROM af_comissoes WHERE afiliado_id=? ORDER BY criado_em DESC LIMIT 60`).all(af.id) as any[];
+  const rot: any = { aguardando: 'Aguardando garantia', liberada: 'Liberada (a receber)', paga: 'Paga', cancelada: 'Cancelada' };
+  const cor: any = { aguardando: '#b7791f', liberada: '#2f855a', paga: '#2b6cb0', cancelada: '#c53030' };
+  const primeiro = (n: any) => _afEsc(String(n || '').trim().split(/\s+/)[0] || 'Cliente');
+  return `<!doctype html><html lang="pt-br"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Painel do Afiliado</title>
+<style>body{margin:0;background:#1d2d3c;color:#fff;font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif}.w{max-width:760px;margin:0 auto;padding:24px 16px 40px}
+h1{font-size:24px;margin:0 0 4px}.sub{color:#c9d4df;margin:0 0 20px}.cards{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin-bottom:20px}
+.c{background:rgba(255,255,255,.07);border:1.5px solid rgba(255,222,89,.3);border-radius:14px;padding:12px}.c b{display:block;font-size:22px;color:#FFDE59}.c span{font-size:13px;color:#c9d4df}
+.box{background:#fffaf0;color:#1b1b1b;border-radius:14px;padding:14px;margin-bottom:16px}.box h2{font-size:17px;margin:0 0 10px}
+.ln{border-top:1px solid #e5dfd2;padding:10px 0}.ln:first-of-type{border-top:0}.ln .u{font-size:13px;word-break:break-all;color:#444;margin:4px 0}
+button{background:#F1541A;color:#fff;border:0;border-radius:10px;padding:8px 12px;font-weight:700;font-size:14px}
+table{width:100%;border-collapse:collapse;font-size:13px}td,th{text-align:left;padding:7px 4px;border-top:1px solid #e5dfd2}
+input{width:100%;box-sizing:border-box;padding:10px;border:1px solid #ccc;border-radius:10px;font-size:15px;margin:6px 0}</style></head><body><div class="w">
+<h1>Olá, ${_afEsc(_primeiroNomeBonito(String(af.nome || '')) || 'afiliado')}!</h1><p class="sub">Seu código: <b>${_afEsc(af.codigo)}</b>${_afValido(af) ? '' : ' · <span style="color:#ff8a80">acesso de afiliado vencido</span>'}</p>
+<div class="cards"><div class="c"><b>${r.cliques}</b><span>cliques nos seus links</span></div><div class="c"><b>${r.vendas}</b><span>vendas registradas</span></div>
+<div class="c"><b>${_afBRL(r.aguardando)}</b><span>aguardando a garantia</span></div><div class="c"><b>${_afBRL(r.liberada)}</b><span>liberado pra receber</span></div>
+<div class="c"><b>${_afBRL(r.paga)}</b><span>já recebido</span></div><div class="c"><b>${r.clientes}</b><span>clientes na sua carteira</span></div></div>
+<div class="box"><h2>Seus links</h2>${links.length ? links.map((l: any) => `<div class="ln"><b>${_afEsc(l.nome)}</b> — comissão de ${l.pct}%<div class="u">${_afEsc(l.url)}</div><button onclick="navigator.clipboard.writeText('${_afEsc(l.url)}');this.textContent='Copiado!'">Copiar link</button></div>`).join('') : '<p>Seus links aparecem aqui assim que os produtos forem liberados.</p>'}
+<p style="font-size:13px;color:#555;margin:10px 0 0">Se a pessoa que você indicou comprar um curso completo depois, você ganha ${_afEsc(pubFlag('af_pct_padrao', '10'))}% — mesmo sem usar o link de novo.</p></div>
+<div class="box"><h2>Sua chave Pix (pra receber)</h2><form method="post" action="/afiliado/${_afEsc(af.codigo)}/pix?t=${_afEsc(af.token)}"><input name="pix" value="${_afEsc(af.pix || '')}" placeholder="CPF, e-mail, telefone ou chave aleatória"><button type="submit">Salvar chave Pix</button></form></div>
+<div class="box"><h2>Suas comissões</h2>${coms.length ? `<table><tr><th>Data</th><th>Produto</th><th>Cliente</th><th>Valor</th><th>Situação</th></tr>${coms.map((c: any) => `<tr><td>${_afEsc(String(c.criado_em || '').slice(8, 10) + '/' + String(c.criado_em || '').slice(5, 7))}</td><td>${_afEsc(c.produto_nome)}</td><td>${primeiro(c.cliente_nome)}</td><td><b>${_afBRL(c.comissao_centavos)}</b></td><td style="color:${cor[c.status] || '#333'};font-weight:700">${_afEsc(rot[c.status] || c.status)}</td></tr>`).join('')}</table>` : '<p>Nenhuma venda ainda. Compartilhe seus links! 🙌</p>'}
+<p style="font-size:12px;color:#666;margin:10px 0 0">As comissões ficam "aguardando" durante os ${_afEsc(pubFlag('af_dias_garantia', '7'))} dias de garantia e depois são liberadas. O pagamento é feito por Pix.</p></div>
+<p style="text-align:center;color:#9fb0c0;font-size:12px">Melodias e Riffs — Formação Afiliados com Propósito</p></div></body></html>`;
+}
+app.get('/afiliado/:codigo', (req: any, res: any) => {
+  try {
+    const af = _afPorCodigo(req.params.codigo);
+    if (!af || String(req.query.t || '') !== String(af.token || '')) return res.status(404).type('html').send('<!doctype html><meta charset="utf-8"><h1 style="font-family:sans-serif">Link inválido</h1>');
+    res.setHeader('Cache-Control', 'no-store');
+    return res.type('html').send(_afPaginaPainel(af));
+  } catch { return res.status(500).type('html').send('<!doctype html><meta charset="utf-8"><h1 style="font-family:sans-serif">Erro</h1>'); }
+});
+app.post('/afiliado/:codigo/pix', express.urlencoded({ extended: false }), (req: any, res: any) => {
+  try {
+    const af = _afPorCodigo(req.params.codigo);
+    if (!af || String(req.query.t || '') !== String(af.token || '')) return res.status(404).send('Link inválido');
+    const pix = String((req.body && req.body.pix) || '').trim().slice(0, 140);
+    db.prepare(`UPDATE af_afiliados SET pix=?, atualizado_em=? WHERE id=?`).run(pix, agora(), af.id);
+    return res.redirect(303, '/afiliado/' + af.codigo + '?t=' + af.token);
+  } catch { return res.status(500).send('Erro'); }
+});
+
+// ---------- ADMIN (x-api-key) ----------
+app.get('/afiliados', (_req: any, res: any) => {
+  try {
+    const afs = db.prepare(`SELECT * FROM af_afiliados ORDER BY criado_em DESC`).all() as any[];
+    res.json({ ok: true, total: afs.length, afiliados: afs.map((a: any) => ({ id: a.id, codigo: a.codigo, nome: a.nome, email: a.email, telefone: a.telefone, ativo: a.ativo, valido_ate: a.valido_ate, valido: _afValido(a), pix: a.pix || '', origem: a.origem, criado_em: a.criado_em, painel: _afPainelUrl(a), links: _afLinks(a), resumo: _afResumo(a.id) })) });
+  } catch (e: any) { res.status(500).json({ ok: false, erro: String(e && e.message || e) }); }
+});
+app.post('/afiliados/criar', (req: any, res: any) => {
+  try {
+    const b = req.body || {};
+    if (!b.email) return res.status(400).json({ ok: false, erro: 'email_obrigatorio' });
+    const r = _afCriarOuRenovar({ nome: b.nome, email: b.email, telefone: b.telefone, validade: b.validade ? _ckValidade(b.validade) : _ckValidade('1ano'), origem: String(b.origem || 'manual') });
+    if (r.af && (b.enviar === true || b.enviar === '1')) _afEnviarBoasVindas(r.af, b.projeto, b.instancia);
+    res.json({ ok: true, novo: r.novo, afiliado: r.af, painel: r.af ? _afPainelUrl(r.af) : '', links: r.af ? _afLinks(r.af) : [] });
+  } catch (e: any) { res.status(500).json({ ok: false, erro: String(e && e.message || e) }); }
+});
+// cria afiliado pra quem JÁ tem acesso válido ao curso da Formação (compras antigas). dry=true só conta.
+app.post('/afiliados/backfill', (req: any, res: any) => {
+  try {
+    const b = req.body || {};
+    const curso = String(b.curso_id || pubFlag('af_curso_id', '8bba4e2f-286e-4c95-8f7b-e0a73185ce36'));
+    const rows = db.prepare(`SELECT m.id aluno_id, m.nome, m.email, m.telefone, a.validade FROM academy_acesso a JOIN academy_matriculas m ON m.id=a.aluno_id WHERE a.alvo_tipo='curso' AND a.alvo_id=?`).all(curso) as any[];
+    const validos = rows.filter((x: any) => _acValida(String(x.validade || '')) && x.email);
+    if (b.dry !== false && b.dry !== '0') return res.json({ ok: true, dry: true, total_acessos: rows.length, validos: validos.length, amostra: validos.slice(0, 5).map((x: any) => ({ nome: x.nome, validade: x.validade })) });
+    let novos = 0, renovados = 0, enviados = 0;
+    for (const x of validos) {
+      const r = _afCriarOuRenovar({ nome: x.nome, email: x.email, telefone: x.telefone, aluno_id: x.aluno_id, validade: String(x.validade || 'vitalicio'), origem: 'backfill' });
+      if (r.novo) novos++; else renovados++;
+      if (r.af && (b.enviar === true || b.enviar === '1') && r.novo) { _afEnviarBoasVindas(r.af, b.projeto, b.instancia); enviados++; }
+    }
+    res.json({ ok: true, dry: false, validos: validos.length, novos, renovados, enviados });
+  } catch (e: any) { res.status(500).json({ ok: false, erro: String(e && e.message || e) }); }
+});
+app.post('/afiliados/reenviar', (req: any, res: any) => {
+  try { const b = req.body || {}; const af = db.prepare(`SELECT * FROM af_afiliados WHERE id=? OR codigo=?`).get(String(b.id || ''), String(b.codigo || '')) as any; if (!af) return res.status(404).json({ ok: false, erro: 'nao_encontrado' }); _afEnviarBoasVindas(af, b.projeto, b.instancia); res.json({ ok: true, codigo: af.codigo, mensagem: _afMsgBoasVindas(af) }); }
+  catch (e: any) { res.status(500).json({ ok: false, erro: String(e && e.message || e) }); }
+});
+app.post('/afiliados/editar', (req: any, res: any) => {
+  try {
+    const b = req.body || {}; const af = db.prepare(`SELECT * FROM af_afiliados WHERE id=? OR codigo=?`).get(String(b.id || ''), String(b.codigo || '')) as any;
+    if (!af) return res.status(404).json({ ok: false, erro: 'nao_encontrado' });
+    const campos: any = {}; for (const k of ['nome', 'telefone', 'valido_ate', 'pix']) if (typeof b[k] === 'string') campos[k] = b[k];
+    if (b.ativo != null) campos.ativo = Number(b.ativo) ? 1 : 0;
+    for (const k of Object.keys(campos)) db.prepare(`UPDATE af_afiliados SET ${k}=?, atualizado_em=? WHERE id=?`).run(campos[k], agora(), af.id);
+    res.json({ ok: true, afiliado: db.prepare(`SELECT * FROM af_afiliados WHERE id=?`).get(af.id) });
+  } catch (e: any) { res.status(500).json({ ok: false, erro: String(e && e.message || e) }); }
+});
+app.get('/afiliados/comissoes', (req: any, res: any) => {
+  try {
+    const st = String(req.query.status || ''); const afq = String(req.query.afiliado || '');
+    let sql = `SELECT c.*, a.codigo, a.nome AS afiliado_nome, a.pix AS afiliado_pix, a.telefone AS afiliado_tel FROM af_comissoes c LEFT JOIN af_afiliados a ON a.id=c.afiliado_id WHERE 1=1`; const args: any[] = [];
+    if (st) { sql += ` AND c.status=?`; args.push(st); }
+    if (afq) { sql += ` AND (a.codigo=? OR a.id=?)`; args.push(afq, afq); }
+    sql += ` ORDER BY c.criado_em DESC LIMIT 500`;
+    const rows = db.prepare(sql).all(...args) as any[];
+    const tot: any = {}; for (const r of rows) tot[r.status] = (tot[r.status] || 0) + Number(r.comissao_centavos || 0);
+    res.json({ ok: true, total: rows.length, totais_centavos: tot, comissoes: rows });
+  } catch (e: any) { res.status(500).json({ ok: false, erro: String(e && e.message || e) }); }
+});
+app.post('/afiliados/comissao/status', (req: any, res: any) => {
+  try {
+    const b = req.body || {}; const ids: string[] = Array.isArray(b.ids) ? b.ids.map((x: any) => String(x)) : [String(b.id || '')];
+    const st = String(b.status || ''); if (['aguardando', 'liberada', 'paga', 'cancelada'].indexOf(st) < 0) return res.status(400).json({ ok: false, erro: 'status_invalido' });
+    let n = 0; for (const id of ids) { if (!id) continue; const r: any = db.prepare(`UPDATE af_comissoes SET status=?, pago_em=CASE WHEN ?='paga' THEN ? ELSE pago_em END, obs=COALESCE(NULLIF(?,''),obs) WHERE id=?`).run(st, st, agora(), String(b.obs || ''), id); n += (r && r.changes) || 0; }
+    res.json({ ok: true, alterados: n });
+  } catch (e: any) { res.status(500).json({ ok: false, erro: String(e && e.message || e) }); }
+});
+app.get('/afiliados/config', (_req: any, res: any) => {
+  try { res.json({ ok: true, ativo: _afAtivoSistema(), formacao_slugs: _afCfgJson('af_formacao_slugs', ['afiliados']), divulgar: _afDivulgar(), pct_padrao: Number(pubFlag('af_pct_padrao', '10')), dias_garantia: Number(pubFlag('af_dias_garantia', '7')), cookie_dias: Number(pubFlag('af_cookie_dias', '90')), projeto: pubFlag('af_projeto', 'teclado'), instancia: pubFlag('af_instancia', ''), avisar_venda: pubFlag('af_avisar_venda', '0') === '1', curso_id: pubFlag('af_curso_id', '8bba4e2f-286e-4c95-8f7b-e0a73185ce36'), msg_boasvindas: pubFlag('af_msg_boasvindas', '') }); }
+  catch (e: any) { res.status(500).json({ ok: false, erro: String(e && e.message || e) }); }
+});
+app.post('/afiliados/config', (req: any, res: any) => {
+  try {
+    const b = req.body || {};
+    if (b.ativo != null) setPubFlag('af_ativo', (b.ativo === true || b.ativo === '1' || b.ativo === 1) ? '1' : '0');
+    if (Array.isArray(b.formacao_slugs)) setPubFlag('af_formacao_slugs', JSON.stringify(b.formacao_slugs.map((s: any) => String(s))));
+    if (Array.isArray(b.divulgar)) setPubFlag('af_divulgar', JSON.stringify(b.divulgar));
+    for (const [k, ch] of [['pct_padrao', 'af_pct_padrao'], ['dias_garantia', 'af_dias_garantia'], ['cookie_dias', 'af_cookie_dias'], ['projeto', 'af_projeto'], ['instancia', 'af_instancia'], ['curso_id', 'af_curso_id'], ['msg_boasvindas', 'af_msg_boasvindas']]) if (b[k] != null) setPubFlag(ch, String(b[k]));
+    if (b.avisar_venda != null) setPubFlag('af_avisar_venda', (b.avisar_venda === true || b.avisar_venda === '1' || b.avisar_venda === 1) ? '1' : '0');
+    res.json({ ok: true });
+  } catch (e: any) { res.status(500).json({ ok: false, erro: String(e && e.message || e) }); }
+});
+// ============================ fim [+afiliados 07/12] ============================
 
 // ============================= ADMIN (x-api-key) =============================
 app.get('/checkout/config', (_req: any, res: any) => {
@@ -20260,6 +20612,7 @@ app.post('/pay/:slug/cobrar', async (req: any, res: any) => {
     // [+ck-extras] registra cupom/desconto/bump usados nesse pedido (pra concessão e relatório)
     try { db.prepare(`UPDATE ck_pedidos SET cupom=?, desconto_centavos=?, bump_slug=?, bumps_json=? WHERE id=?`).run(_cupomCod, _descont, (_bumpSlugsPagos[0] || ''), JSON.stringify(_bumpSlugsPagos), pedidoId); } catch { /* */ }
     try { db.prepare(`UPDATE ck_pedidos SET endereco_json=? WHERE id=?`).run(JSON.stringify((b && b.endereco) || {}), pedidoId); } catch { /* */ } // [+checkout-black 16/11]
+    try { _afMarcarPedido(pedidoId, req); } catch { /* [+afiliados 07/12] guarda o afiliado do pedido (cookie mr_af / ref) */ }
     let j: any;
     try { j = await _ckPagarme('/orders', 'POST', payload); }
     catch (e: any) {
