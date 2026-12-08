@@ -14794,14 +14794,14 @@ function _acEhAdmin(req: any): boolean {
 function _acAdminBannerCtrl(escopo: string, id: string): string {
   const ep = escopo === 'home' ? '/area/adm/banner-home' : '/area/adm/curso-banner';
   const dom = esc(id || 'novo');
-  const idj = JSON.stringify(String(id || ''));
+  const idj = JSON.stringify(String(id || '')); // [+fix-onclick-aspas 08/12] idj nao e mais usado no onclick (aspas duplas quebravam o atributo); id vai entre aspas simples via esc()
   return `<div class="admwrap">`
     + `<button type="button" class="admbtn" onclick="var p=document.getElementById('admpnl-${dom}');if(p)p.classList.toggle('on')">\u{1F4F7} Trocar banner</button>`
     + `<div class="admcap">Desktop: ${RESO_DESKTOP} · Celular: ${RESO_MOBILE}</div>`
     + `<div class="admpnl" id="admpnl-${dom}">`
     + `<label>Imagem do computador — ${RESO_DESKTOP}<input type="file" accept="image/*" class="admf-d"></label>`
     + `<label>Imagem do celular — ${RESO_MOBILE}<input type="file" accept="image/*" class="admf-m"></label>`
-    + `<button type="button" class="admbtn save" onclick="acAdmSalvar(this,${idj},'${ep}')">Salvar banner</button>`
+    + `<button type="button" class="admbtn save" onclick="acAdmSalvar(this,'${esc(id || '')}','${ep}')">Salvar banner</button>`
     + `<span class="admmsg"></span>`
     + `</div></div>`;
 }
