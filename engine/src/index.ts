@@ -11051,6 +11051,8 @@ console.log('[etapa28] publicador na nuvem carregado (INERTE ate publicador_ativ
 
   // --- processa 1 evento (envia se ligado; sempre loga) ---
   const capiProcessar = async (fonte: string, pix: CapiPixel | null, eventName: string, d: CapiDados): Promise<void> => {
+  // [+skip-teste-lastlink] Purchase com valor 0 = ping/teste da LastLink (sem dado de cliente); Meta rejeita (subcode 2804050). Nao envia; loga como ignorado.
+  if (eventName === 'Purchase' && !(Number(d && d.valorCentavos) > 0)) { try { capiLog({ status:'ignorado', fonte, evento:eventName, pixel_id: pix ? pix.pixel_id : null, valor_centavos:d.valorCentavos, pagina:d.pagina, produto:d.produto, resposta:'teste/sem-valor (nao enviado)' }); } catch(e){} return; }
     const ligado = pubFlag('capi_ativo', '0') === '1';
     if (!pix) { capiLog({ status: 'erro', fonte, evento: eventName, valor_centavos: d.valorCentavos, pagina: d.pagina, produto: d.produto, erro: 'nenhum pixel configurado' }); return; }
     if (!ligado) { capiLog({ status: 'inerte', fonte, evento: eventName, pixel_id: pix.pixel_id, valor_centavos: d.valorCentavos, pagina: d.pagina, produto: d.produto, resposta: 'capi_ativo=0 (não enviado)' }); return; }
@@ -17604,6 +17606,9 @@ const _ACESSO_ACADEMY_MSG: any[] = [
     projeto: 'baixo', instancia: 'Baixo', emoji: '🎸',
     video: 'https://motor.melodiaseriffs.com.br/media/academy/tutorial-baixista-pro.mp4',
     grupo: 'https://chat.whatsapp.com/IgtKeUcgDfT8AHtluJev3H' },
+  { match: /20\s*dedilhado/i, curso: 'd0a1889e-1738-408d-8de3-227f5af90ece', produto_nome: 'Método Tecladista Pró',
+    projeto: 'teclado', instancia: 'Teclado-mr3-novo', emoji: '🎹',
+    video: 'https://motor.melodiaseriffs.com.br/vsl/media/39e87017-307c-449a-8569-fd8ce5fe46a8' },
   // extensivel: 1 linha por produto low-ticket que tenha curso na Academia + mensagem/video prontos.
 ];
 const _acAcessoMsgTexto = (m: any, nome: string, email: string, link: string): string =>
