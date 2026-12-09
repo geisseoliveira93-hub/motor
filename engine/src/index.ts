@@ -21435,13 +21435,11 @@ app.post('/yt/guia-links', async (req: any, res: any) => {
     let token = '';
     try { token = await pbYtTokenLives(projeto); } catch (e: any) { return res.status(500).json({ ok: false, erro: 'token: ' + String(e && e.message || e) }); }
     const H: any = { Authorization: 'Bearer ' + token };
-    const uploads = await _guiaUploadsPlaylist(token);
-    if (!uploads) return res.status(500).json({ ok: false, erro: 'nao_achei_uploads' });
-    const allIds: string[] = []; let pageToken = '';
-    for (let pg = 0; pg < 40; pg++) {
-      const u = 'https://www.googleapis.com/youtube/v3/playlistItems?part=contentDetails&maxResults=50&playlistId=' + encodeURIComponent(uploads) + (pageToken ? '&pageToken=' + encodeURIComponent(pageToken) : '');
+    const allIds: string[] = []; const _vistos: any = {}; let pageToken = '';
+    for (let pg = 0; pg < 12; pg++) {
+      const u = 'https://www.googleapis.com/youtube/v3/search?part=id&forMine=true&type=video&order=date&maxResults=50&q=' + encodeURIComponent('do zero ao seu') + (pageToken ? '&pageToken=' + encodeURIComponent(pageToken) : '');
       let j: any = {}; try { const r: any = await fetch(u, { headers: H }); j = await r.json(); } catch { break; }
-      for (const it of ((j && j.items) || [])) { const v = it && it.contentDetails && it.contentDetails.videoId; if (v) allIds.push(v); }
+      for (const it of ((j && j.items) || [])) { const v = it && it.id && it.id.videoId; if (v && !_vistos[v]) { _vistos[v] = 1; allIds.push(v); } }
       pageToken = (j && j.nextPageToken) || ''; if (!pageToken) break;
     }
     const itens: any[] = []; let aplicados = 0;
