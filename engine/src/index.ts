@@ -11812,7 +11812,7 @@ console.log('[etapa28] publicador na nuvem carregado (INERTE ate publicador_ativ
         // [lives-religar] push com reconexao automatica
         // [+ig-live-nuvem] Instagram: manda o video no formato VERTICAL (fundo borrado + video horizontal centralizado)
         const _ehIg = String(dd.plataforma || '') === 'instagram';
-        const _igPreCodec = _ehIg ? ['-filter_complex', '[0:v]split=2[bg][fg];[bg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=30:4[bgb];[fg]scale=1080:-2:force_original_aspect_ratio=decrease[fgs];[bgb][fgs]overlay=(W-w)/2:(H-h)/2,format=yuv420p[vout]', '-map', '[vout]', '-map', '0:a?'] : [];
+        const _igPreCodec = _ehIg ? _igPreCodecMontar(String(dd.instrumento || rid.replace(/^igfixo-/, '')).toLowerCase()) : [];
         livPushResiliente({ liveId, canalId: key, rec, input, rtmpFull: full, preInput: inputPre, isRtmp: true, durRef: livDurRef, inicioMs: livInicioMs, broadcastId: '', platNome: platNome + (dd.nome ? ' (' + String(dd.nome).slice(0, 40) + ')' : ''), preCodec: _igPreCodec });
         // [+ig-live-nuvem] se ligado (ig_live_nuvem_ativo=1), abre o navegador invisivel na nuvem e da o "Transmitir ao vivo" (depois do ffmpeg conectar na chave)
         if (_ehIg && pubFlag('ig_live_nuvem_ativo', '0') === '1') {
@@ -21399,6 +21399,104 @@ app.post('/campanha-wa/teste-envio', async (req: any, res: any) => {
 // ============================================================================
 // [+campanha-wa 17/11] fim automação de disparo
 // ============================================================================
+
+// ===================== [+yt-guia-links 09/12 Ezequias] =====================
+const _GUIA_LINK: Record<string, string> = {
+  teclado: 'https://pay.melodiaseriffs.com.br/guia-completo-teclado',
+  violao: 'https://pay.melodiaseriffs.com.br/guia-completo-violao',
+  baixo: 'https://pay.melodiaseriffs.com.br/guia-completo-baixo',
+};
+const _GUIA_PADROES: RegExp[] = [
+  /https?:\/\/(?:www\.)?clkdmg\.site\/[^\s]+/gi,
+  /https?:\/\/[a-z0-9.]*eduzz\.com\/[^\s]+/gi,
+  /https?:\/\/(?:api\.whatsapp\.com|wa\.me)\/[^\s]+/gi,
+  /https?:\/\/[a-z0-9.]*melodiaseriffs\.com\.br\/aulas[^\s]*/gi,
+];
+function _guiaTransformaDesc(desc: string, novo: string): { nova: string; acao: string } {
+  const d = String(desc || '');
+  if (d.indexOf(novo) >= 0) return { nova: d, acao: 'ja_ok' };
+  let trocou = false; let out = d;
+  for (const re of _GUIA_PADROES) { re.lastIndex = 0; if (re.test(out)) { re.lastIndex = 0; out = out.replace(re, novo); trocou = true; } }
+  if (trocou) return { nova: out, acao: 'trocou' };
+  const cta = '\u{1F449} Guia Completo do Zero ao seu 1º Hino: ' + novo;
+  out = d.trim() ? (d.trim() + '\n\n' + cta) : cta;
+  return { nova: out, acao: 'preencheu' };
+}
+async function _guiaUploadsPlaylist(token: string): Promise<string> {
+  try { const r: any = await fetch('https://www.googleapis.com/youtube/v3/channels?part=contentDetails&mine=true', { headers: { Authorization: 'Bearer ' + token } }); const j: any = await r.json(); return (j && j.items && j.items[0] && j.items[0].contentDetails && j.items[0].contentDetails.relatedPlaylists && j.items[0].contentDetails.relatedPlaylists.uploads) || ''; } catch { return ''; }
+}
+app.post('/yt/guia-links', async (req: any, res: any) => {
+  try {
+    const b = req.body || {};
+    const projeto = String(b.projeto || '').trim().toLowerCase();
+    const aplicar = b.aplicar === true || b.aplicar === 1 || b.aplicar === '1';
+    const novo = _GUIA_LINK[projeto];
+    if (!novo) return res.status(400).json({ ok: false, erro: 'projeto_invalido (use teclado|violao|baixo)' });
+    let token = '';
+    try { token = await pbYtTokenLives(projeto); } catch (e: any) { return res.status(500).json({ ok: false, erro: 'token: ' + String(e && e.message || e) }); }
+    const H: any = { Authorization: 'Bearer ' + token };
+    const uploads = await _guiaUploadsPlaylist(token);
+    if (!uploads) return res.status(500).json({ ok: false, erro: 'nao_achei_uploads' });
+    const allIds: string[] = []; let pageToken = '';
+    for (let pg = 0; pg < 40; pg++) {
+      const u = 'https://www.googleapis.com/youtube/v3/playlistItems?part=contentDetails&maxResults=50&playlistId=' + encodeURIComponent(uploads) + (pageToken ? '&pageToken=' + encodeURIComponent(pageToken) : '');
+      let j: any = {}; try { const r: any = await fetch(u, { headers: H }); j = await r.json(); } catch { break; }
+      for (const it of ((j && j.items) || [])) { const v = it && it.contentDetails && it.contentDetails.videoId; if (v) allIds.push(v); }
+      pageToken = (j && j.nextPageToken) || ''; if (!pageToken) break;
+    }
+    const itens: any[] = []; let aplicados = 0;
+    for (let i = 0; i < allIds.length; i += 50) {
+      const lote = allIds.slice(i, i + 50);
+      let j: any = {}; try { const r: any = await fetch('https://www.googleapis.com/youtube/v3/videos?part=snippet,status&id=' + lote.join(','), { headers: H }); j = await r.json(); } catch { continue; }
+      for (const it of ((j && j.items) || [])) {
+        const sn = it.snippet || {}; const stt = it.status || {};
+        const titulo = String(sn.title || ''); const vis = String(stt.privacyStatus || '');
+        if (!/do zero ao seu/i.test(titulo)) continue;
+        if (vis !== 'public' && vis !== 'unlisted') continue;
+        const tr = _guiaTransformaDesc(String(sn.description || ''), novo);
+        const item: any = { videoId: it.id, titulo: titulo.slice(0, 80), visibilidade: vis, acao: tr.acao, antes: String(sn.description || '').slice(0, 140), depois: tr.nova.slice(0, 180) };
+        if (aplicar && tr.acao !== 'ja_ok') {
+          const body: any = { id: it.id, snippet: { title: sn.title, categoryId: sn.categoryId || '10', description: tr.nova } };
+          if (sn.defaultLanguage) body.snippet.defaultLanguage = sn.defaultLanguage;
+          try { const up: any = await fetch('https://www.googleapis.com/youtube/v3/videos?part=snippet', { method: 'PUT', headers: Object.assign({}, H, { 'Content-Type': 'application/json' }), body: JSON.stringify(body) }); if (up.ok) { aplicados++; item.aplicado = true; } else { item.aplicado = false; item.erro = (await up.text()).slice(0, 180); } } catch (e: any) { item.aplicado = false; item.erro = String(e && e.message || e); }
+        }
+        itens.push(item);
+      }
+    }
+    res.json({ ok: true, projeto, aplicar, total_videos: allIds.length, encontradas: itens.length, aplicados, link_novo: novo, itens });
+  } catch (e: any) { res.status(500).json({ ok: false, erro: String(e && e.message || e) }); }
+});
+// ===================== [+encaixe-arte-ig 09/12 Ezequias] =====================
+// No push do Instagram, em vez do fundo borrado, usa a ARTE do instrumento como fundo
+// (1080x1920) com o video horizontal encaixado (1040x585) na posicao certa. Se a arte
+// nao estiver disponivel, CAI no fundo borrado (comportamento original). Arte baixada 1x
+// do GitHub _assets pro MEDIA_DIR no boot.
+const _ART_LIVE_RAW = 'https://raw.githubusercontent.com/geisseoliveira93-hub/motor/main/_assets/';
+function _artLivePos(inst: string): number { const m: Record<string, number> = { teclado: 909, violao: 1119, baixo: 1012 }; return m[inst] || 0; }
+function _artLiveLocal(inst: string): string { return MEDIA_DIR + '/live-bg-' + inst + '.png'; }
+async function _artLiveBaixar(): Promise<void> {
+  for (const inst of ['teclado', 'violao', 'baixo']) {
+    try {
+      const p = _artLiveLocal(inst);
+      if (fs.existsSync(p) && fs.statSync(p).size > 1000) continue;
+      const r: any = await fetch(_ART_LIVE_RAW + 'live-bg-' + inst + '.png');
+      if (!r.ok) continue;
+      const buf = Buffer.from(await r.arrayBuffer());
+      if (buf.length > 1000) { try { fs.mkdirSync(MEDIA_DIR, { recursive: true }); } catch { /* */ } fs.writeFileSync(p, buf); }
+    } catch { /* segue; cai no fundo borrado */ }
+  }
+}
+function _igPreCodecMontar(inst: string): string[] {
+  try {
+    const vtop = _artLivePos(inst); const art = _artLiveLocal(inst);
+    if (vtop && fs.existsSync(art) && fs.statSync(art).size > 1000) {
+      return ['-loop', '1', '-i', art, '-filter_complex', '[0:v]scale=1040:585,setsar=1[v];[1:v][v]overlay=20:' + vtop + ',format=yuv420p[vout]', '-map', '[vout]', '-map', '0:a?', '-shortest'];
+    }
+  } catch { /* fallback */ }
+  return ['-filter_complex', '[0:v]split=2[bg][fg];[bg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=30:4[bgb];[fg]scale=1080:-2:force_original_aspect_ratio=decrease[fgs];[bgb][fgs]overlay=(W-w)/2:(H-h)/2,format=yuv420p[vout]', '-map', '[vout]', '-map', '0:a?'];
+}
+try { void _artLiveBaixar(); } catch { /* */ }
+// ===================== FIM [+yt-guia-links / +encaixe-arte-ig] =====================
 
 app.listen(PORT, () => console.log(`[engine] ouvindo na porta ${PORT} — base ${PUBLIC_BASE_URL}`));
 
