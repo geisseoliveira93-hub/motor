@@ -4628,7 +4628,26 @@ app.post('/webhook/payment/:provider', async (req, res) => {
     // Best-effort e envolto em try/catch: NUNCA pode quebrar a entrega. Só Purchase (aprovado)
     // e InitiateCheckout (perdido). Enquanto capi_ativo=0 no motor, isto só grava log 'inerte'.
     try {
-      const _capiEv = categoria === 'aprovado' ? 'Purchase' : (categoria === 'perdido' && !_ehDedilhados) ? 'InitiateCheckout' : null;
+      // [+purchase-dedupe-pedido 14/12] LastLink manda varios eventos 'aprovado' por pedido (order_confirmed COM preco
+      // + product_access_started SEM preco=valor 0), cada um com pedido/Id diferente -> o Purchase CAPI saia 2x no Meta
+      // (um com valor, um com valor 0 que ainda dava erro de dados insuficientes). Correcao: Purchase UMA vez por venda
+      // -> ignora o 'aprovado' sem valor e deduplica por comprador+produto numa janela de 6h. Add-only, best-effort.
+      let _purchaseJaCapi = false;
+      if (categoria === 'aprovado') {
+        const _valCapiC = Math.round(Number(p.valor || 0) * 100);
+        if (_valCapiC <= 0) { _purchaseJaCapi = true; }
+        else {
+          try {
+            db.exec(`CREATE TABLE IF NOT EXISTS purchase_capi_enviado (chave TEXT PRIMARY KEY, criado_em TEXT)`);
+            const _pkCapiC = provider + '|' + String(p.email || p.telefone || p.pedido || '').toLowerCase() + '|' + String(p.produtoId || p.produtoNome || '');
+            const _cutCapiC = new Date(Date.now() - 6 * 3600 * 1000).toISOString();
+            const _exCapiC: any = db.prepare(`SELECT criado_em FROM purchase_capi_enviado WHERE chave=?`).get(_pkCapiC);
+            if (_exCapiC && String(_exCapiC.criado_em) > _cutCapiC) _purchaseJaCapi = true;
+            else db.prepare(`INSERT INTO purchase_capi_enviado (chave, criado_em) VALUES (?,?) ON CONFLICT(chave) DO UPDATE SET criado_em=excluded.criado_em`).run(_pkCapiC, agora());
+          } catch { /* dedupe best-effort */ }
+        }
+      }
+      const _capiEv = categoria === 'aprovado' ? (_purchaseJaCapi ? null : 'Purchase') : (categoria === 'perdido' && !_ehDedilhados) ? 'InitiateCheckout' : null;
       if (_capiEv && capiHookPagamento) {
         await capiHookPagamento(provider, {
           email: p.email, telefone: p.telefone,
