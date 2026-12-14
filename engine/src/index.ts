@@ -5397,6 +5397,11 @@ function _toolsDef(projeto?: string): any[] {
   if (projeto === 'comunidade') {
     base.push({ type: 'function', function: { name: 'direcionar_instrumento', description: 'Use SOMENTE quando descobrir qual instrumento a pessoa toca ou quer aprender. Direciona a conversa pro agente daquele instrumento, que assume a qualificacao do ponto em que esta. instrumento: violao, teclado ou baixo.', parameters: { type: 'object', properties: { instrumento: { type: 'string', enum: ['violao', 'teclado', 'baixo'] } }, required: ['instrumento'] } } });
   }
+  // [+fluxo-apresentacao 14/12] tools do fluxo de apresentacao (so quando a flag do instrumento esta ligada)
+  if (projeto && _apresFluxoAtivo(projeto)) {
+    base.push({ type: 'function', function: { name: 'agendar_apresentacao', description: 'Agenda o ENVIO da apresentacao em video no dia/horario que a pessoa escolheu. Use SO depois que a pessoa (1) escolheu QUAL curso quer conhecer, (2) deu um dia e horario pra assistir e (3) voce ja salvou o WhatsApp dela com salvar_whatsapp. curso: "guia" (fundamentos) ou "mentoria" (do zero ao avancado). data: AAAA-MM-DD. hora: HH:MM (horario de Brasilia).', parameters: { type: 'object', properties: { curso: { type: 'string', enum: ['guia','mentoria'] }, data: { type: 'string' }, hora: { type: 'string' } }, required: ['curso','data','hora'] } } });
+    base.push({ type: 'function', function: { name: 'enviar_empilhamento', description: 'Use QUANDO a pessoa TERMINOU de assistir a apresentacao do Curso e Mentoria e voltou perguntando o PRECO / como entra / quanto custa. Dispara automaticamente a oferta completa (resumo + preco + link). NAO escreva a oferta nem o preco voce mesmo; so chame esta ferramenta. NAO use pra quem viu so o Guia do Zero.', parameters: { type: 'object', properties: {} } } });
+  }
   return base;
 }
 
@@ -5501,6 +5506,9 @@ async function _execTool(projeto: string, conversa: any, nomeFerr: string, args:
       }
       return { ok: true, direcionado: true, instrumento: inst, agenteId: alvo.id };
     }
+    // [+fluxo-apresentacao 14/12]
+    if (nomeFerr === 'agendar_apresentacao') { return _apresAgendar(projeto, conversa, args); }
+    if (nomeFerr === 'enviar_empilhamento') { return await _apresEnviarEmpilhamento(projeto, conversa); }
   } catch (e: any) {
     return { ok: false, erro: String(e && e.message || e) };
   }
@@ -5524,6 +5532,167 @@ async function _chamarLLM(messages: any[], modelo: string, temperatura: number, 
   if (!res.ok) throw new Error(`LLM ${res.status}: ${txt}`);
   return (data && data.choices && data.choices[0] && data.choices[0].message) || { content: '' };
 }
+
+// ============ [+fluxo-apresentacao 14/12] Fluxo "manda apresentacao por nivel" (substitui a reuniao). ADD-ONLY, atras da flag apres_fluxo_<projeto>. ============
+const APRES_PLAYER_BASE = 'https://motor.melodiaseriffs.com.br/v/';
+const APRES_CFG: Record<string, any> = {
+  teclado: {
+    vslMentoria: '4d9cde9b-f2e7-4802-a925-7f3815428e5a', vslGuia: '',
+    checkout: 'https://pay.melodiaseriffs.com.br/curso-teclado',
+    fundamentos: 'a se achar no teclado, os primeiros acordes, juntar as duas mãos e tirar seu primeiro louvor',
+    empilhamento: [
+      'Que bom que você assistiu até o fim! 🙌 Deixa eu organizar tudo que você viu. O Curso e Mentoria de Teclado Gospel foi feito pra te tirar do zero e te deixar tocando na igreja em até 3 meses — e ele é 3 em 1: a plataforma completa (do zero ao avançado, acessa de qualquer aparelho, com os PDFs e cifras), o grupo exclusivo no WhatsApp onde você grava seu vídeo tocando e eu te corrijo todo dia, e as mentorias ao vivo toda semana.',
+      'O diferencial que você viu é o método de encadeamento de acordes — tocar tudo pertinho, trocando só 1 ou 2 dedos — e vem em combo com o curso "Como Tocar de Ouvido". Ainda leva os bônus: teclado criativo, fundos pra oração e pregação, a Harpa Cristã com 640 hinos em PDF, teoria musical e dicionário de acordes.',
+      'E você entra com 2 garantias: 14 dias pra testar e devolvo tudo se não gostar; e mais 1 ano — se fizer sua parte e não evoluir, devolvo seu dinheiro + R$1.000. E presta atenção: o acesso normal é de 1 ano, mas porque você está aqui conversando comigo, entrando hoje você ganha 2 ANOS de acesso 🔥',
+      'O investimento é de R$1.500, mas no valor promocional sai por R$997 à vista ou 12x de R$99,70. Esse valor + os 2 anos ficam disponíveis só por poucos dias — pra garantir é só por aqui 👇 https://pay.melodiaseriffs.com.br/curso-teclado',
+    ],
+  },
+  baixo: {
+    vslMentoria: 'fd1dc072-6435-423c-bb71-4df899caa1e2', vslGuia: '',
+    checkout: 'https://pay.melodiaseriffs.com.br/curso-baixo',
+    fundamentos: 'as notas no braço, as tônicas e as primeiras levadas pra acompanhar o louvor na igreja',
+    empilhamento: [
+      'Que bom que você assistiu até o fim! 🙌 Deixa eu organizar tudo que você viu. O Curso e Mentoria de Baixo Gospel foi feito pra te deixar tocando na igreja em até 3 meses — e ele é 3 em 1: a plataforma completa (do zero ao avançado, acessa de qualquer aparelho, com PDFs e tablaturas), o grupo exclusivo no WhatsApp onde você manda seu vídeo tocando e recebe sua correção todo dia, e as mentorias ao vivo toda semana pelo Zoom + plantão de dúvidas.',
+      'Fora o suporte ativo o tempo todo e os bônus que você viu na aula. E você entra com 2 garantias: 14 dias pra testar e devolvo tudo se não gostar; e mais 1 ano — se fizer sua parte e não evoluir, devolvo seu dinheiro + R$1.000.',
+      'E olha esse detalhe: o acesso normal é de 1 ano, mas porque você está aqui conversando comigo, entrando hoje você ganha 2 ANOS de acesso 🔥',
+      'O investimento é de R$1.500, mas no valor promocional sai por R$997 à vista ou 12x de R$99,70. Esse valor + os 2 anos ficam disponíveis só por poucos dias — pra garantir é só por aqui 👇 https://pay.melodiaseriffs.com.br/curso-baixo',
+    ],
+  },
+  violao: {
+    vslMentoria: '0a57a808-5e4d-4813-a0b0-2e55b20351d6', vslGuia: '',
+    checkout: 'https://pay.melodiaseriffs.com.br/curso-violao',
+    fundamentos: 'os primeiros acordes, a batida e o dedilhado pra tocar seu primeiro louvor inteiro',
+    empilhamento: [
+      'Que bom que você assistiu até o fim! 🙌 Deixa eu organizar tudo que você viu. O Curso e Mentoria de Violão Gospel foi feito pra te tirar do zero e te deixar tocando na igreja em até 3 meses — e ele é 3 em 1: a plataforma completa (do zero ao avançado, acessa de qualquer aparelho, com os PDFs e cifras), o grupo exclusivo no WhatsApp onde você grava seu vídeo tocando e eu te corrijo todo dia, e as mentorias ao vivo toda semana.',
+      'E leva os bônus que você viu: o curso completo de tocar de ouvido, a Harpa cifrada com 640 hinos (cifra + partitura), módulo de fundos musicais, dicionário de acordes e o repertório sempre atualizado. Você ainda entra com 2 garantias: 14 dias pra testar e devolvo tudo se não gostar; e mais 1 ano — se fizer sua parte e não evoluir, devolvo seu dinheiro + R$1.000.',
+      'E olha: o acesso normal é de 1 ano, mas porque você está aqui conversando comigo, entrando hoje você ganha 2 ANOS de acesso 🔥',
+      'Na aula o valor ficou em R$1.500, mas no valor promocional sai por R$997 à vista ou 12x de R$99,70. Esse valor promocional + os 2 anos ficam disponíveis só por poucos dias — pra garantir é só por aqui 👇 https://pay.melodiaseriffs.com.br/curso-violao',
+    ],
+  },
+};
+function _apresFluxoAtivo(projeto: string): boolean { try { return pubFlag('apres_fluxo_' + projeto, '0') === '1'; } catch { return false; } }
+function _apresCfg(projeto: string): any { return (APRES_CFG as any)[projeto] || null; }
+function _apresGrupo(projeto: string): string { try { const sd = (AGENTE_SEED as any)[projeto] || {}; return String(sd.grupo || ''); } catch { return ''; } }
+function _apresComprou(projeto: string, contatoId: string): boolean { if (!contatoId) return false; try { return !!_ehClienteOuAluno(projeto, contatoId); } catch { return false; } }
+function _apresRetencaoBucket(vslId: string, contatoId: string): string {
+  if (!contatoId || !vslId) return 'nao_abriu';
+  try {
+    const r = db.prepare("SELECT MAX(pct) m, COUNT(*) n FROM vsl_eventos WHERE vsl_id=? AND contato_id=?").get(vslId, contatoId) as any;
+    const n = Number((r && r.n) || 0); const m = Number((r && r.m) || 0);
+    if (!n) return 'nao_abriu';
+    if (m >= 85) return 'assistiu';
+    return 'parou';
+  } catch { return 'nao_abriu'; }
+}
+function _apresExtraPrompt(projeto: string): string {
+  if (!_apresFluxoAtivo(projeto)) return '';
+  const cfg = _apresCfg(projeto); if (!cfg) return '';
+  const temGuia = !!cfg.vslGuia;
+  const L: string[] = [];
+  L.push('===== AJUSTE 14/12 (REGRA NOVA - VALE SOBRE TUDO ACIMA) =====');
+  L.push('IDADE: a idade minima agora e 18 anos (NAO 24). De 18 pra cima segue no fluxo normal. ABAIXO de 18, encerre com carinho dizendo que os conteudos do professor sao pra maiores de 18, mande o link do grupo gratis e finalize. IGNORE qualquer regra anterior que fale em 24 anos ou em mandar quem tem 18 a 23 pro grupo - agora 18+ e lead normal.');
+  L.push('VOCE NAO MARCA MAIS REUNIAO / SESSAO / CALL. Esqueca marcar_agendamento, listar_horarios_livres e horarios de sessao com o professor. No lugar da call, voce OFERECE UMA APRESENTACAO EM VIDEO, assim:');
+  if (temGuia) {
+    L.push('PASSO 1 - Depois de qualificar (18+, perfil certo, dor clara), apresente os DOIS caminhos do professor, 1 a 2 baloes curtos, sem bullet:');
+    L.push('  (A) FUNDAMENTOS (parte inicial): do jeito certo e pelo caminho mais rapido, pra sair do zero e ja tocar o primeiro hino - ' + cfg.fundamentos + '.');
+    L.push('  (B) DO ZERO AO AVANCADO (Curso e Mentoria): plataforma completa em ordem + grupo no WhatsApp onde manda o video tocando e recebe correcao + mentorias ao vivo toda semana; pra quem quer evoluir de verdade e ir alem dos fundamentos.');
+    L.push('PASSO 2 - Pergunte qual dos DOIS faz mais sentido pra pessoa conhecer agora. Ela escolhe UM (curso="guia" pra fundamentos, curso="mentoria" pro do zero ao avancado).');
+    L.push('SE a pessoa quiser ver OS DOIS: NAO aceite. Diga com gentileza que a apresentacao e de um de cada vez e que voce quer mostrar a certa; peca pra ela escolher qual faz MAIS sentido agora e siga com o escolhido.');
+  } else {
+    L.push('PASSO 1 - Depois de qualificar (18+, perfil certo, dor clara), diga que o professor tem uma apresentacao do metodo Curso e Mentoria (do zero ao avancado): plataforma completa em ordem + grupo no WhatsApp onde manda o video tocando e recebe correcao + mentorias ao vivo toda semana. Use sempre curso="mentoria".');
+    L.push('PASSO 2 - (sem escolha de curso agora)');
+  }
+  L.push('PASSO 3 - ESCASSEZ + HORARIO: diga que voce tem uma apresentacao em video pra mostrar, MAS que e um video de uma PROMOCAO que a escola fez e NAO fica no ar o tempo todo; por isso, pra voce liberar e enviar, precisa saber qual o melhor DIA e HORARIO que a pessoa consegue assistir com calma. Peca o dia e a hora.');
+  L.push('PASSO 4 - Peca o WhatsApp com DDD (chame salvar_whatsapp) se ainda nao tiver, explicando que e pra enviar a apresentacao no horario combinado.');
+  L.push('PASSO 5 - Com curso escolhido + dia + hora + WhatsApp salvo, chame agendar_apresentacao (curso, data=AAAA-MM-DD, hora=HH:MM BRT). NAO mande o link voce mesmo - o sistema envia no horario combinado com um gatilho de urgencia. Depois de agendar, confirme pra pessoa que no dia/horario combinado voce libera a aula.');
+  L.push('QUANDO A PESSOA TERMINAR DE ASSISTIR e voltar perguntando o PRECO / como entra / quanto custa (so quem viu o Curso e Mentoria): chame enviar_empilhamento (ela dispara a oferta completa com preco e link). NAO escreva preco nem link voce mesmo.');
+  L.push('Se a pessoa escolheu o GUIA (fundamentos) e perguntar preco ao terminar, encaminhe pro Ezequias (transferir_fila) - o empilhamento automatico e so do Curso e Mentoria.');
+  L.push('Nunca use "ce"; use "voce". Mantenha o tom natural (ta, pra, ne). Uma pergunta por vez.');
+  L.push('===== FIM DO AJUSTE 14/12 =====');
+  return '\n\n' + L.join('\n') + '\n';
+}
+function _apresAgendar(projeto: string, conversa: any, args: any): any {
+  const cfg = _apresCfg(projeto); if (!cfg) return { ok: false, erro: 'sem_config' };
+  const _ct = conversa.contato_id ? (db.prepare("SELECT telefone FROM contatos WHERE id=?").get(conversa.contato_id) as any) : null;
+  const wa = _normalizarTelBR((_ct && _ct.telefone) || '');
+  if (!_waTelValido(wa)) return { ok: false, erro: 'sem_whatsapp', instrucao: 'Antes de agendar, peca o WhatsApp com DDD e salve com salvar_whatsapp.' };
+  let curso = String(args.curso || 'mentoria').toLowerCase(); if (curso !== 'guia' && curso !== 'mentoria') curso = 'mentoria';
+  let vslId = curso === 'guia' ? cfg.vslGuia : cfg.vslMentoria;
+  if (!vslId) { curso = 'mentoria'; vslId = cfg.vslMentoria; }
+  if (!vslId) return { ok: false, erro: 'sem_video' };
+  const data = String(args.data || '').trim(); const hora = String(args.hora || '').trim();
+  const md = data.match(/^(\d{4})-(\d{2})-(\d{2})$/); const mh = hora.match(/^(\d{1,2}):(\d{2})$/);
+  if (!md || !mh) return { ok: false, erro: 'data_hora_invalida', instrucao: 'Use data AAAA-MM-DD e hora HH:MM (horario de Brasilia).' };
+  const enviarMs = Date.UTC(Number(md[1]), Number(md[2]) - 1, Number(md[3]), Number(mh[1]) + 3, Number(mh[2]));
+  const minMs = Date.now() + 2 * 60000;
+  const quandoMs = (!Number.isFinite(enviarMs) || enviarMs < minMs) ? minMs : enviarMs;
+  const envioIso = new Date(quandoMs).toISOString();
+  const inst = ((conversa as any).instancia) || (CONFIG.numeroPadrao && (CONFIG.numeroPadrao as any)[projeto]) || '';
+  const origemIg = String(conversa.telefone || '').startsWith('ig:') ? 1 : 0;
+  const link = APRES_PLAYER_BASE + vslId + '?c=' + (conversa.contato_id || '');
+  const grupo = _apresGrupo(projeto);
+  const plano: any[] = [{ tipo: 'envio', add: 0 }, { tipo: 'fu1', add: 1 }, { tipo: 'fu2', add: 2 }, { tipo: 'fu3', add: 3 }];
+  if (origemIg && grupo) plano.push({ tipo: 'fu_grupo', add: 5 });
+  try {
+    for (const p of plano) {
+      const when = new Date(quandoMs + p.add * 86400000).toISOString();
+      db.prepare("INSERT INTO apresentacao_envios(id,projeto,contato_id,telefone,instancia,curso,vsl_id,link,enviar_em,tipo,origem_ig,status,criado_em) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")
+        .run(randomUUID(), projeto, conversa.contato_id || null, wa, inst, curso, vslId, link, when, p.tipo, origemIg, 'pendente', agora());
+    }
+  } catch (e: any) { return { ok: false, erro: String(e && e.message || e) }; }
+  return { ok: true, curso, enviar_em: envioIso, agendado: true, instrucao: 'Agendado. Confirme pra pessoa que no dia/horario combinado voce libera a apresentacao. NAO mande o link agora.' };
+}
+async function _apresEnviarEmpilhamento(projeto: string, conversa: any): Promise<any> {
+  const cfg = _apresCfg(projeto); if (!cfg || !cfg.empilhamento || !cfg.empilhamento.length) return { ok: false, erro: 'sem_empilhamento' };
+  const _ct = conversa.contato_id ? (db.prepare("SELECT telefone FROM contatos WHERE id=?").get(conversa.contato_id) as any) : null;
+  const wa = _normalizarTelBR((_ct && _ct.telefone) || conversa.telefone || '');
+  const inst = ((conversa as any).instancia) || (CONFIG.numeroPadrao && (CONFIG.numeroPadrao as any)[projeto]) || '';
+  if (!_waTelValido(wa)) return { ok: false, erro: 'sem_whatsapp', instrucao: 'Peca o WhatsApp com DDD (salvar_whatsapp) e chame de novo.' };
+  for (const b of cfg.empilhamento) {
+    try { await enviarTexto(projeto as any, wa, String(b), inst || undefined); } catch (e) { console.log('[apres-empilhamento] falha', e); }
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+  return { ok: true, enviado: cfg.empilhamento.length, instrucao: 'As mensagens da oferta (resumo + preco + link) ja foram enviadas. NAO repita o preco nem o link; so responda duvidas que a pessoa tiver.' };
+}
+function _apresTextoFollowup(r: any): string {
+  const cfg = _apresCfg(r.projeto); const checkout = cfg ? cfg.checkout : '';
+  if (r.tipo === 'envio') { return 'Como combinamos, tô liberando sua apresentação agora 🙌 Separa esse tempinho e assiste com calma, porque ela fica disponível só por pouco tempo. Quando terminar, me avisa aqui 👇\n' + String(r.link || ''); }
+  if (r.tipo === 'fu_grupo') { const g = _apresGrupo(r.projeto); if (!g) return ''; return 'Ei! Enquanto isso, entra no nosso grupo gratuito no WhatsApp — eu solto dicas e mini-aulas por lá toda semana pra te ajudar a evoluir 🎶 Bora? 👉 ' + g; }
+  const bucket = _apresRetencaoBucket(r.vsl_id, r.contato_id || '');
+  if (bucket === 'nao_abriu') {
+    if (r.tipo === 'fu3') return 'Hoje é o último dia pra assistir aquela apresentação que te separei — depois ela sai do ar. Consegue ver ainda hoje? Me avisa que eu te acompanho 🙏';
+    return 'Oi! Vi que você ainda não conseguiu assistir a apresentação que te mandei 👀 Vale muito a pena ver até o fim, e ela fica no ar só por pouco tempo. Consegue dar uma olhada hoje? Quando terminar me avisa!';
+  }
+  if (bucket === 'parou') {
+    if (r.tipo === 'fu3') return 'Último dia pra terminar aquela apresentação 🙂 A parte mais importante tá no final — dá uma conferida enquanto ainda está no ar e me avisa quando acabar!';
+    return 'Oi! Notei que você começou a apresentação mas não terminou 🙂 A parte mais importante tá no final. Dá uma olhadinha enquanto ainda dá tempo — e me avisa quando terminar que eu te explico o próximo passo!';
+  }
+  if (r.tipo === 'fu1') return 'E aí, o que achou da apresentação? 🙌 Como você assistiu, já te adianto: dá pra entrar por R$997 à vista ou 12x de R$99,70, com 2 ANOS de acesso — mas essa condição é por poucos dias. Quer que eu te explique como funciona?' + (checkout ? ('\nPra garantir: ' + checkout) : '');
+  if (r.tipo === 'fu2') return 'Não quero que você perca: a condição promocional (R$997 à vista ou 12x de R$99,70) + os 2 anos de acesso estão acabando — amanhã é o último dia. Se fizer sentido pra você, é agora 👇\n' + checkout;
+  if (r.tipo === 'fu3') return 'Hoje é o ÚLTIMO dia da condição promocional com os 2 anos de acesso. Depois volta pro valor normal e pro acesso de 1 ano. Se você quer tocar na igreja de verdade, é agora 🙏\n' + checkout;
+  return '';
+}
+try {
+  db.exec("CREATE TABLE IF NOT EXISTS apresentacao_envios (id TEXT PRIMARY KEY, projeto TEXT, contato_id TEXT, telefone TEXT, instancia TEXT, curso TEXT, vsl_id TEXT, link TEXT, enviar_em TEXT, tipo TEXT, origem_ig INTEGER DEFAULT 0, status TEXT DEFAULT 'pendente', erro TEXT, enviado_em TEXT, criado_em TEXT)");
+} catch (e) { /* tabela best-effort */ }
+setInterval(async () => {
+  try {
+    const nowISO = agora();
+    const rows = db.prepare("SELECT * FROM apresentacao_envios WHERE status='pendente' AND enviar_em <= ? ORDER BY enviar_em LIMIT 30").all(nowISO) as any[];
+    for (const r of rows) {
+      try {
+        if (r.tipo !== 'envio' && (new Date(nowISO).getTime() - new Date(r.enviar_em).getTime() > 6 * 3600000)) { db.prepare("UPDATE apresentacao_envios SET status='pulado', erro='atrasado', enviado_em=? WHERE id=? AND status='pendente'").run(agora(), r.id); continue; }
+        const wa = _normalizarTelBR(String(r.telefone || ''));
+        if (!_waTelValido(wa)) { db.prepare("UPDATE apresentacao_envios SET status='pulado', erro='sem_whatsapp', enviado_em=? WHERE id=? AND status='pendente'").run(agora(), r.id); continue; }
+        if (r.tipo !== 'envio' && _apresComprou(r.projeto, r.contato_id)) { db.prepare("UPDATE apresentacao_envios SET status='cancelado', erro='comprou', enviado_em=? WHERE id=? AND status='pendente'").run(agora(), r.id); continue; }
+        const got = db.prepare("UPDATE apresentacao_envios SET status='enviado', enviado_em=? WHERE id=? AND status='pendente'").run(agora(), r.id);
+        if (!(got as any).changes) continue;
+        const txt = _apresTextoFollowup(r);
+        if (txt) { try { await enviarTexto(r.projeto, wa, txt, r.instancia || undefined); } catch (e: any) { db.prepare("UPDATE apresentacao_envios SET status='erro', erro=? WHERE id=?").run(String(e && e.message || e), r.id); } }
+      } catch (e: any) { try { db.prepare("UPDATE apresentacao_envios SET status='erro', erro=? WHERE id=?").run(String(e && e.message || e), r.id); } catch { /* */ } }
+    }
+  } catch { /* ticker apresentacao best-effort */ }
+}, 60 * 1000);
 
 // --------- Runtime do agente: processa UMA mensagem recebida ---------
 // opts.teste=true: nao envia pelo WhatsApp, devolve as respostas num array (pro Chat de teste).
@@ -5573,7 +5742,7 @@ async function processarMensagemAgente(projeto: string, telefone: string, texto:
   const respostasEnviadas: string[] = [];
   try {
     for (let loop = 0; loop < AGENTE_MAX_TOOL_LOOPS; loop++) {
-      const messages = [{ role: 'system', content: String(agente.prompt || '') }].concat(historico);
+      const messages = [{ role: 'system', content: String(agente.prompt || '') + _apresExtraPrompt(projeto) }].concat(historico);
       const msg = await _chamarLLM(messages, agente.modelo, agente.temperatura, tools);
       if (msg._semChave) { return { ok: false, motivo: 'LLM sem chave (LLM_API_KEY)' }; }
 
