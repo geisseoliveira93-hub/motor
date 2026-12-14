@@ -4577,6 +4577,30 @@ app.post('/webhook/payment/:provider', async (req, res) => {
 
     const projeto = projetoDoProduto(p.produtoId, p.produtoNome);
     const categoria = classificaPagamento(provider, p.status);
+    // [+ic-real-dedilhados 14/12] InitiateCheckout REAL do Dedilhados/Tecladista Pro (offer CD0AA67DB / nome "20 Dedilhados", projeto teclado):
+    // dispara UMA vez por pedido no 1o evento daquele pedido (pix/boleto gerado, aprovado OU recusado), no pixel de teclado,
+    // value 37, reaproveitando fbc+advanced matching do capiHookPagamento. Dedup por pedido. Purchase NAO muda. Best-effort.
+    let _ehDedilhados = false;
+    try {
+      const _oidDed = String((b?.Data || b?.data || b)?.Offer?.Id || (b?.Data || b?.data || b)?.Offer?.id || '').trim().toUpperCase();
+      _ehDedilhados = provider === 'lastlink' && projeto === 'teclado'
+        && (_oidDed === 'CD0AA67DB' || /20\s*dedilhados/i.test(String(p.produtoNome || '')));
+    } catch { _ehDedilhados = false; }
+    if (_ehDedilhados) {
+      try {
+        db.exec(`CREATE TABLE IF NOT EXISTS ic_checkout_enviado (pedido TEXT PRIMARY KEY, criado_em TEXT)`);
+        const _icInfo: any = db.prepare(`INSERT OR IGNORE INTO ic_checkout_enviado (pedido, criado_em) VALUES (?,?)`).run(String(p.pedido || ''), agora());
+        if (_icInfo && _icInfo.changes > 0 && capiHookPagamento) {
+          await capiHookPagamento(provider, {
+            email: p.email, telefone: p.telefone,
+            valorCentavos: 3700,
+            produto: p.produtoNome, produtoId: p.produtoId, evento: 'InitiateCheckout',
+            nome: (p as any).nome || null, pedido: (p as any).pedido || null,
+            utms: _utmVenda, fbclid: _fbclVenda,
+          }).catch(() => {});
+        }
+      } catch { /* ic-real best-effort: nunca quebra o webhook */ }
+    }
     // [+mapa-br 26/11] Mapa da Palavra (ebook BR via LastLink): entrega e da PROPRIA LastLink (6 PDFs por e-mail).
     // O motor NAO cria aluno/curso/magic link/fluxo: so manda 1 confirmacao no 8151 + Purchase CAPI no pixel BR (projeto 'mapabr').
     if (categoria === 'aprovado' && provider === 'lastlink' && /mapa da palavra/i.test(String(p.produtoNome || ''))) {
@@ -4604,7 +4628,7 @@ app.post('/webhook/payment/:provider', async (req, res) => {
     // Best-effort e envolto em try/catch: NUNCA pode quebrar a entrega. Só Purchase (aprovado)
     // e InitiateCheckout (perdido). Enquanto capi_ativo=0 no motor, isto só grava log 'inerte'.
     try {
-      const _capiEv = categoria === 'aprovado' ? 'Purchase' : categoria === 'perdido' ? 'InitiateCheckout' : null;
+      const _capiEv = categoria === 'aprovado' ? 'Purchase' : (categoria === 'perdido' && !_ehDedilhados) ? 'InitiateCheckout' : null;
       if (_capiEv && capiHookPagamento) {
         await capiHookPagamento(provider, {
           email: p.email, telefone: p.telefone,
