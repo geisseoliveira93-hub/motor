@@ -5580,7 +5580,7 @@ async function _chamarLLM(messages: any[], modelo: string, temperatura: number, 
 const APRES_PLAYER_BASE = 'https://motor.melodiaseriffs.com.br/v/';
 const APRES_CFG: Record<string, any> = {
   teclado: {
-    vslMentoria: '4d9cde9b-f2e7-4802-a925-7f3815428e5a', vslGuia: '',
+    vslMentoria: '4d9cde9b-f2e7-4802-a925-7f3815428e5a', vslGuia: 'e80e1c98-05de-430a-910a-f5e3937c9687',
     checkout: 'https://pay.melodiaseriffs.com.br/curso-teclado',
     fundamentos: 'a se achar no teclado, os primeiros acordes, juntar as duas mãos e tirar seu primeiro louvor',
     empilhamento: [
@@ -5591,7 +5591,7 @@ const APRES_CFG: Record<string, any> = {
     ],
   },
   baixo: {
-    vslMentoria: 'fd1dc072-6435-423c-bb71-4df899caa1e2', vslGuia: '',
+    vslMentoria: 'fd1dc072-6435-423c-bb71-4df899caa1e2', vslGuia: 'a66992f9-9241-478e-80fa-9d4a0cd8f6a6',
     checkout: 'https://pay.melodiaseriffs.com.br/curso-baixo',
     fundamentos: 'as notas no braço, as tônicas e as primeiras levadas pra acompanhar o louvor na igreja',
     empilhamento: [
@@ -5602,7 +5602,7 @@ const APRES_CFG: Record<string, any> = {
     ],
   },
   violao: {
-    vslMentoria: '0a57a808-5e4d-4813-a0b0-2e55b20351d6', vslGuia: '',
+    vslMentoria: '0a57a808-5e4d-4813-a0b0-2e55b20351d6', vslGuia: '14e31920-f75d-4d43-8656-4cd54ad36d15',
     checkout: 'https://pay.melodiaseriffs.com.br/curso-violao',
     fundamentos: 'os primeiros acordes, a batida e o dedilhado pra tocar seu primeiro louvor inteiro',
     empilhamento: [
