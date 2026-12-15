@@ -4379,6 +4379,7 @@ const _PRECO_ITEM_BAIXO: { match: string; preco: number }[] = [
   { match: '200 cifras', preco: 19 },       // ebook 200 cifras (bump)
   { match: 'ritmos e groove', preco: 12 },  // Guia Express 11 ritmos (bump)
   { match: 'baixista', preco: 37 },         // principal Metodo Baixista Pro
+  { match: 'dedilhado', preco: 37 },        // [+dedilhados-vr 12/12] Tecladista Pro (20 Dedilhados) LastLink — faltava e marcava 0 no painel
 ];
 function _precoItemBaixo(nome: string): number {
   const n = String(nome || '').toLowerCase();
@@ -4475,6 +4476,34 @@ function _vendasReaisBackfill(): void {
   } catch (e: any) { console.log('[vendas-reais] backfill erro (seguindo):', e && e.message || e); }
 }
 try { _vendasReaisBackfill(); } catch { /* best-effort */ }
+// [+dedilhados-vr 12/12 add-only] Backfill one-time das vendas LastLink de DEDILHADOS que ficaram fora
+// de vendas_reais (antes do fix a tabela de preco nao tinha 'dedilhado' -> preco 0 -> nao gravava ->
+// painel marcava 0). So Dedilhados; NAO mexe em Baixo/Hotmart. Idempotente (upsert por pessoa+dia + flag 1x).
+// OBS: cria pub_kv aqui porque essa tabela so e criada mais abaixo no boot — sem isso o pubFlag lancava
+// erro nesta posicao e o backfill era pulado inteiro.
+try {
+  try { db.exec(`CREATE TABLE IF NOT EXISTS pub_kv (chave TEXT PRIMARY KEY, valor TEXT, atualizado_em TEXT)`); } catch { /* ja existe */ }
+  if (pubFlag('vendas_reais_dedilhados_fix_v2', '0') !== '1') {
+    const _ddrows = db.prepare(`SELECT raw_json, criado_em FROM webhook_pagamento_log WHERE provider='lastlink' ORDER BY criado_em ASC`).all() as any[];
+    let _ddn = 0;
+    for (const _ddrow of _ddrows) {
+      let _ddb: any = null; try { _ddb = JSON.parse(_ddrow.raw_json); } catch { continue; }
+      const _ddp = normalizaPagamento('lastlink', _ddb);
+      if (classificaPagamento('lastlink', _ddp.status) !== 'aprovado') continue;
+      if (!/dedilhad/i.test(String(_ddp.produtoNome || ''))) continue;
+      const _ddident = String(_ddp.email || _ddp.telefone || '').toLowerCase(); if (!_ddident) continue;
+      let _ddtotal = 0; try { for (const _ddit of _itensPagamento('lastlink', _ddb)) _ddtotal += _precoItemBaixo(_ddit.produtoNome); } catch { /* */ }
+      if (_ddtotal <= 0) _ddtotal = _precoItemBaixo(_ddp.produtoNome || '');
+      if (_ddtotal <= 0) continue;
+      let _dddia = ''; try { _dddia = new Date(new Date(_ddrow.criado_em).getTime() - 3 * 3600000).toISOString().slice(0, 10); } catch { _dddia = String(_ddrow.criado_em || '').slice(0, 10); }
+      const _ddbucket = _recProdutoBucket(_ddp.produtoNome || '');
+      _vendaRealUpsertLastlink('lastlink|' + _dddia + '|' + _ddident, _ddbucket, _ddp.produtoNome || '', _ddtotal, _dddia);
+      _ddn++;
+    }
+    try { setPubFlag('vendas_reais_dedilhados_fix_v2', '1'); } catch { /* */ }
+    console.log('[dedilhados-vr] backfill concluido (' + _ddn + ' vendas de dedilhados gravadas).');
+  }
+} catch (e: any) { console.log('[dedilhados-vr] backfill erro (seguindo):', e && e.message || e); }
 // ============ fim [+vendas-reais] ============
 
 
@@ -16337,6 +16366,17 @@ app.post('/webhook/hotmart', async (req: any, res: any) => {
     try { if (projRastreio === 'bajista') await _registrarVendaRealHotmartES(pedido, email, telefone, produtoNome); } catch { /* vendas-reais ES best-effort */ }
     try { _acMatricularPorVenda({ produtoNome, email, nome, telefone }); } catch { /* best-effort */ }
     await _capiPurchase(); // [+hotmart-capi 15/11] espelha a compra no pixel isolado do Bajista
+    // [+bump-es 12/12 add-only] Order bumps ES da Hotmart (Guia Ritmos y Grooves 9226636 / Combo Cifras 9226659):
+    // se o produto do evento tem fluxo proprio, entrega pelo fluxo (Guia = msg + {link_magico}; Combo = texto + 4 PDFs)
+    // e NAO manda a mensagem fixa do Bajista. _acMatricularPorVenda (acima) ja liberou o curso da Guia pelo mapa.
+    // Espelha o /webhook/payment. dispararEntrega tem dedup de 15min por fluxo_chave. Guarda o Bajista principal.
+    try {
+      const _ehBajistaPrinc = /bajista/i.test(produtoNome) || _pid === '8954222' || _pid === 'K108463130P';
+      if (!_ehBajistaPrinc && produtoFluxoMatch(_pid, produtoNome)) {
+        await dispararEntrega('baixo' as any, telefone, nome, _pid, produtoNome).catch(() => {});
+        return res.json({ ok: true, entregue_bump: true, produto: produtoNome, email });
+      }
+    } catch { /* [+bump-es] best-effort: nunca quebra a entrega do Bajista */ }
     let tok = '';
     try { const al: any = db.prepare(`SELECT token_login FROM academy_matriculas WHERE lower(email)=?`).get(email); tok = (al && al.token_login) || ''; if (!tok) { tok = _acToken(); db.prepare(`UPDATE academy_matriculas SET token_login=? WHERE lower(email)=?`).run(tok, email); } } catch { /* */ }
     const link = _AREA_URL + '/area/entrar/' + tok;
