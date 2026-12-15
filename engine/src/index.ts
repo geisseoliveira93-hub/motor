@@ -16364,6 +16364,33 @@ app.post('/webhook/hotmart', async (req: any, res: any) => {
     if (!dd.changes) return res.json({ ok: true, duplicado: true });
     _hotmartRegistraVenda(pedido, projRastreio, produtoNome, _valorC);
     try { if (projRastreio === 'bajista') await _registrarVendaRealHotmartES(pedido, email, telefone, produtoNome); } catch { /* vendas-reais ES best-effort */ }
+    // [+hotmart-painel-trafego 15/12 add-only] Encaminha a venda Hotmart APROVADA pro painel de trafego (LogPose/UTMify) -
+    // e esse painel que dispara o aviso de venda no Telegram (igual LastLink/gateway). So aprovado com valor>0 e e-mail. Best-effort, nunca quebra a entrega.
+    try {
+      if (pubFlag('painel_trafego_ativo', '1') === '1' && email) {
+        const _ptUrlH = pubFlag('painel_trafego_webhook_url', 'https://trafego.melodiaseriffs.com.br/api/webhook/api/0f850ae2');
+        const _ptValorH = Number(_valorC || 0) / 100;
+        if (_ptUrlH && _ptValorH > 0) {
+          const _ptBodyH = {
+            external_id: String(pedido || ''),
+            status: 'approved',
+            amount: _ptValorH,
+            product_external_id: String(_pid || ''),
+            product_name: String(produtoNome || ''),
+            product_price: _ptValorH,
+            customer_email: String(email || ''),
+            customer_name: nome || null,
+            customer_phone: telefone || null,
+            utm_source: null, utm_medium: null, utm_campaign: null, utm_content: null, utm_term: null,
+          };
+          const _ptCtrlH = new AbortController();
+          const _ptToH = setTimeout(() => { try { _ptCtrlH.abort(); } catch { /* */ } }, 8000);
+          fetch(_ptUrlH, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(_ptBodyH), signal: _ptCtrlH.signal })
+            .catch(() => { /* painel-trafego best-effort */ })
+            .finally(() => { try { clearTimeout(_ptToH); } catch { /* */ } });
+        }
+      }
+    } catch { /* painel-trafego Hotmart best-effort: nunca quebra a entrega */ }
     try { _acMatricularPorVenda({ produtoNome, email, nome, telefone }); } catch { /* best-effort */ }
     await _capiPurchase(); // [+hotmart-capi 15/11] espelha a compra no pixel isolado do Bajista
     // [+bump-es 12/12 add-only] Order bumps ES da Hotmart (Guia Ritmos y Grooves 9226636 / Combo Cifras 9226659):
