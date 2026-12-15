@@ -4344,6 +4344,7 @@ function normalizaPagamento(provider: string, b: any): {
 function classificaPagamento(provider: string, statusRaw: string): 'aprovado' | 'perdido' | 'reembolso' | 'outro' {
   const s = String(statusRaw || '').toLowerCase();
   if (provider === 'lastlink') {
+    if (/refund_period_over|period_over/.test(s)) return 'outro'; // [+fix-refund-period-over 15/12] janela de garantia ENCERRADA (venda confirmada) - NAO revogar
     if (/refund|chargeback/.test(s)) return 'reembolso';
     if (/order_confirmed|recurrent_payment|product_access_started/.test(s)) return 'aprovado';
     if (/canceled|cancelled|expired|abandoned/.test(s)) return 'perdido';
