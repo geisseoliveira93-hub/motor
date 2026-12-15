@@ -16369,7 +16369,19 @@ app.post('/webhook/hotmart', async (req: any, res: any) => {
     try {
       if (pubFlag('painel_trafego_ativo', '1') === '1' && email) {
         const _ptUrlH = pubFlag('painel_trafego_webhook_url', 'https://trafego.melodiaseriffs.com.br/api/webhook/api/0f850ae2');
-        const _ptValorH = Number(_valorC || 0) / 100;
+        // [+hotmart-valor-brl 15/12] A Hotmart cobra em MXN e o painel e em REAIS. Usa o LIQUIDO do produtor ja convertido pra BRL no proprio webhook
+        // (commissions source=PRODUCER -> currency_conversion.converted_value, converted_to_currency=BRL). Fallback: price se ja vier em BRL. Evita mandar MXN como se fosse real.
+        let _ptValorH = 0;
+        try {
+          const _commH: any[] = Array.isArray(d && d.commissions) ? d.commissions : [];
+          const _prodC: any = _commH.find((c: any) => String((c && c.source) || '').toUpperCase() === 'PRODUCER');
+          if (_prodC) {
+            const _cc: any = _prodC.currency_conversion;
+            if (_cc && String(_cc.converted_to_currency || '').toUpperCase() === 'BRL' && Number(_cc.converted_value) > 0) _ptValorH = Number(_cc.converted_value);
+            else if (String(_prodC.currency_value || '').toUpperCase() === 'BRL' && Number(_prodC.value) > 0) _ptValorH = Number(_prodC.value);
+          }
+          if (!(_ptValorH > 0)) { const _pcH: any = (d && d.purchase && d.purchase.price) || {}; if (String(_pcH.currency_value || '').toUpperCase() === 'BRL' && Number(_pcH.value) > 0) _ptValorH = Number(_pcH.value); }
+        } catch { /* [+hotmart-valor-brl] best-effort */ }
         if (_ptUrlH && _ptValorH > 0) {
           const _ptBodyH = {
             external_id: String(pedido || ''),
