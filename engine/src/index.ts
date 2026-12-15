@@ -12027,11 +12027,17 @@ console.log('[etapa28] publicador na nuvem carregado (INERTE ate publicador_ativ
         // [+ig-live-nuvem] Instagram: manda o video no formato VERTICAL (fundo borrado + video horizontal centralizado)
         const _ehIg = String(dd.plataforma || '') === 'instagram';
         const _igPreCodec = _ehIg ? _igPreCodecMontar(String(dd.instrumento || rid.replace(/^igfixo-/, '')).toLowerCase()) : [];
-        livPushResiliente({ liveId, canalId: key, rec, input, rtmpFull: full, preInput: inputPre, isRtmp: true, durRef: livDurRef, inicioMs: livInicioMs, broadcastId: '', platNome: platNome + (dd.nome ? ' (' + String(dd.nome).slice(0, 40) + ')' : ''), preCodec: _igPreCodec });
-        // [+ig-live-nuvem] se ligado (ig_live_nuvem_ativo=1), abre o navegador invisivel na nuvem e da o "Transmitir ao vivo" (depois do ffmpeg conectar na chave)
-        if (_ehIg && pubFlag('ig_live_nuvem_ativo', '0') === '1') {
+        // [+ig-live-nuvem ordem 15/12] IG c/ nuvem ligada: ABRE a sala e arma a chave persistente ANTES de empurrar o push (senao o IG recusa: "Publish Rejected / Invalid URL"). Push dispara no onArmed (ou fallback 60s). Reaplica o fix de 10/12, agora no GitHub pra nao reverter em deploy.
+        const _ehIgNuvem = _ehIg && pubFlag('ig_live_nuvem_ativo', '0') === '1';
+        const _pushArgsIg: any = { liveId, canalId: key, rec, input, rtmpFull: full, preInput: inputPre, isRtmp: true, durRef: livDurRef, inicioMs: livInicioMs, broadcastId: '', platNome: platNome + (dd.nome ? ' (' + String(dd.nome).slice(0, 40) + ')' : ''), preCodec: _igPreCodec };
+        if (_ehIgNuvem) {
           const _contaIg = String(dd.instrumento || rid.replace(/^igfixo-/, '')).toLowerCase();
-          setTimeout(() => { import('./ig-live-nuvem').then((m: any) => m.iniciarLiveIgNuvem({ conta: _contaIg, titulo: live.titulo || 'Ao vivo' })).then((r: any) => livLog('ig-live-nuvem', liveId, _contaIg, JSON.stringify(r))).catch((e: any) => livLog('ig-live-nuvem erro', liveId, _contaIg, String(e && e.message || e))); }, 9000);
+          let _pushIniciadoIg = false;
+          const _startPushIg = () => { if (_pushIniciadoIg) return; _pushIniciadoIg = true; try { livPushResiliente(_pushArgsIg); } catch (e: any) { livLog('ig push onArmed erro', liveId, _contaIg, String(e?.message || e)); } };
+          const _fbPushIg = setTimeout(_startPushIg, 60000);
+          import('./ig-live-nuvem').then((m: any) => m.iniciarLiveIgNuvem({ conta: _contaIg, titulo: live.titulo || 'Ao vivo', onArmed: () => { clearTimeout(_fbPushIg); _startPushIg(); } })).then((r: any) => livLog('ig-live-nuvem', liveId, _contaIg, JSON.stringify(r))).catch((e: any) => { clearTimeout(_fbPushIg); _startPushIg(); livLog('ig-live-nuvem erro', liveId, _contaIg, String(e && e.message || e)); });
+        } else {
+          livPushResiliente(_pushArgsIg);
         }
       } catch (e: any) {
         livSetDestino(liveId, key, { plataforma: String(d.plataforma || 'facebook'), status: 'erro', erro: String(e?.message || e).slice(0, 400) });
