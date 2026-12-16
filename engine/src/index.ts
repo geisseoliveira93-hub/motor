@@ -19243,6 +19243,57 @@ console.log('[+obs-audiencia] rota /obs/audiencia carregada (audiencia ao vivo Y
 })();
 // ===================== [+faxina-media] fim =====================
 
+// ===================== [+cifras-cofre 16/12] blindagem: cifras/academy NUNCA somem =====================
+// 2a camada de seguranca (o Ezequias pediu depois de as cifras sumirem 2x numa limpeza de disco).
+// Mantem um COFRE (copia protegida) do conteudo PERMANENTE da area do aluno FORA de /data/media, em
+// /data/_cofre_academy, onde NENHUMA limpeza de /data/media chega. A cada ciclo: (1) copia o que for
+// NOVO pro cofre (nunca apaga do cofre); (2) se alguma pasta de cifras ZEROU ou caiu >50%, RESTAURA do
+// cofre na hora e avisa no Telegram. ADD-ONLY, best-effort TOTAL (nunca quebra nada). O cofre so cresce,
+// entao cifra que voltar continua la mesmo que suma de novo. Roda ~3min apos subir e a cada 6h.
+(function () {
+  try {
+    const _cp: any = require('child_process');
+    const _fs: any = require('fs');
+    const ACAD = '/data/media/academy';
+    const COFRE = '/data/_cofre_academy';
+    // pastas PERMANENTES protegidas (conteudo que NAO se re-baixa sozinho do OneDrive)
+    const PROT = ['cifras', 'cifras-baixo', 'cifras-violao', 'cifras-extra', 'capas', 'audio'];
+    function _conta(dir: string): number {
+      try { return Number(String(_cp.execSync('find "' + dir + '" -type f 2>/dev/null | wc -l', { timeout: 60000 })).trim()) || 0; } catch { return 0; }
+    }
+    function _cofreGuard(): void {
+      try {
+        if (!_fs.existsSync(ACAD)) return;
+        try { _fs.mkdirSync(COFRE, { recursive: true }); } catch { /* */ }
+        const avisos: string[] = [];
+        for (const f of PROT) {
+          const src = ACAD + '/' + f;
+          const bak = COFRE + '/' + f;
+          if (!_fs.existsSync(src)) continue;
+          try { _fs.mkdirSync(bak, { recursive: true }); } catch { /* */ }
+          const nAcad = _conta(src);
+          // 1) copia o NOVO pro cofre (no-clobber: nunca sobrescreve nem apaga o que ja esta no cofre)
+          if (nAcad > 0) { try { _cp.execSync('cp -rn "' + src + '/." "' + bak + '/" 2>/dev/null', { timeout: 600000 }); } catch { /* */ } }
+          // 2) perda catastrofica (zerou ou caiu >50%)? restaura do cofre AGORA
+          const nCofre = _conta(bak);
+          if (nCofre > 0 && (nAcad === 0 || nAcad < nCofre * 0.5)) {
+            try { _cp.execSync('cp -rn "' + bak + '/." "' + src + '/" 2>/dev/null', { timeout: 600000 }); } catch { /* */ }
+            const nDepois = _conta(src);
+            avisos.push('\u2022 ' + f + ': tinha ' + nAcad + ' arquivo(s), RESTAUREI do cofre pra ' + nDepois + ' (cofre guarda ' + nCofre + ')');
+          }
+        }
+        if (avisos.length) {
+          try { tgEnviar('\u{1F6E1} <b>Protecao de cifras ativada</b>\nUma ou mais pastas de conteudo da area do aluno sumiram e foram RESTAURADAS automaticamente do cofre:\n' + avisos.join('\n') + '\n\nNinguem precisa fazer nada; ja esta no ar de novo.').catch(() => { /* */ }); } catch { /* */ }
+        }
+      } catch { /* cofre best-effort */ }
+    }
+    setTimeout(_cofreGuard, 3 * 60 * 1000);       // 3min apos subir: enche o cofre e confere
+    setInterval(_cofreGuard, 6 * 60 * 60 * 1000); // a cada 6h
+    console.log('[cifras-cofre] blindagem carregada (cofre em ' + COFRE + ', ' + PROT.length + ' pastas protegidas)');
+  } catch (e: any) { console.log('[cifras-cofre] erro no bloco (seguindo):', e && e.message ? e.message : e); }
+})();
+// ===================== [+cifras-cofre] fim =====================
+
 // ===================== [+memoria-aprendizado 16/12] =====================
 // MEMORIA DE APRENDIZADO DO AGENTE (pedido do Ezequias): a cada atendimento os dados ja ficam
 // salvos (mensagens/transacoes/vsl_eventos). 1x POR SEMANA o motor analisa TODOS os atendimentos
