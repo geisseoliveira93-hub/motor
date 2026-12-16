@@ -5835,7 +5835,7 @@ async function processarMensagemAgente(projeto: string, telefone: string, texto:
   const respostasEnviadas: string[] = [];
   try {
     for (let loop = 0; loop < AGENTE_MAX_TOOL_LOOPS; loop++) {
-      const messages = [{ role: 'system', content: String(agente.prompt || '') + _apresExtraPrompt(projeto) }].concat(historico);
+      const messages = [{ role: 'system', content: String(agente.prompt || '') + _apresExtraPrompt(projeto) + _memoriaAprendizado(projeto) }].concat(historico);
       const msg = await _chamarLLM(messages, agente.modelo, agente.temperatura, tools);
       if (msg._semChave) { return { ok: false, motivo: 'LLM sem chave (LLM_API_KEY)' }; }
 
@@ -19206,6 +19206,113 @@ console.log('[+obs-audiencia] rota /obs/audiencia carregada (audiencia ao vivo Y
   } catch (e: any) { console.log('[faxina-media] erro no bloco (seguindo):', e && e.message ? e.message : e); }
 })();
 // ===================== [+faxina-media] fim =====================
+
+// ===================== [+memoria-aprendizado 16/12] =====================
+// MEMORIA DE APRENDIZADO DO AGENTE (pedido do Ezequias): a cada atendimento os dados ja ficam
+// salvos (mensagens/transacoes/vsl_eventos). 1x POR SEMANA o motor analisa TODOS os atendimentos
+// da semana, compara o que funcionou (comprou/assistiu a VSL) com o que nao funcionou (sumiu/objecao),
+// gera LICOES curtas e passa a injeta-las no prompt do agente nas proximas conversas. 100% automatico.
+// NAO mexe nos guardrails (anti-promessa/preco continuam fixos e acima de tudo). ADD-ONLY.
+(function () {
+  try {
+    db.exec("CREATE TABLE IF NOT EXISTS closer_aprendizados (id TEXT PRIMARY KEY, criado_em TEXT, semana TEXT, projeto TEXT, categoria TEXT, licao TEXT, evidencia TEXT, ativo INTEGER DEFAULT 1)");
+    db.exec("CREATE TABLE IF NOT EXISTS closer_aprend_run (semana TEXT PRIMARY KEY, criado_em TEXT, qtd INTEGER)");
+  } catch (e: any) { try { console.log('[memoria-aprendizado] erro criando tabelas:', e && e.message); } catch { /* */ } }
+})();
+// Semana ISO (ex.: 2026-W50) pra travar 1 execucao por semana.
+function _aprendSemIso(d?: Date): string {
+  const t = d ? new Date(d.getTime()) : new Date();
+  t.setHours(0, 0, 0, 0);
+  t.setDate(t.getDate() + 3 - ((t.getDay() + 6) % 7));
+  const week1 = new Date(t.getFullYear(), 0, 4);
+  const semana = 1 + Math.round(((t.getTime() - week1.getTime()) / 86400000 - 3 + ((week1.getDay() + 6) % 7)) / 7);
+  return t.getFullYear() + '-W' + String(semana).padStart(2, '0');
+}
+// Cache do bloco de licoes por projeto (evita bater no banco a cada mensagem).
+const _aprendCache: Record<string, { txt: string; ts: number }> = {};
+function _memoriaAprendizado(projeto: string): string {
+  try {
+    const key = String(projeto || 'all');
+    const c = _aprendCache[key];
+    if (c && (Date.now() - c.ts) < 5 * 60 * 1000) return c.txt;
+    const rows = db.prepare("SELECT categoria, licao FROM closer_aprendizados WHERE ativo=1 AND (projeto=? OR projeto='' OR projeto IS NULL) ORDER BY criado_em DESC LIMIT 20").all(key) as any[];
+    let txt = '';
+    if (rows && rows.length) {
+      txt = "\n\n===== MEMORIA DE APRENDIZADO (o que a experiencia das conversas mostrou) =====\n"
+        + "Use estas licoes a seu favor nas proximas mensagens. Elas NAO substituem as regras fixas acima "
+        + "(nunca prometer resultado/prazo, nunca inventar preco). Sao so o que vem funcionando melhor ou pior:\n";
+      for (const r of rows) txt += "- " + (r.categoria ? '[' + r.categoria + '] ' : '') + String(r.licao || '').trim() + "\n";
+    }
+    _aprendCache[key] = { txt, ts: Date.now() };
+    return txt;
+  } catch { return ''; }
+}
+async function _aprendizadoSemanal(forcar?: boolean): Promise<void> {
+  try {
+    const sem = _aprendSemIso();
+    if (!forcar) {
+      const ja = db.prepare("SELECT semana FROM closer_aprend_run WHERE semana=?").get(sem);
+      if (ja) return; // ja analisou esta semana
+    }
+    const cutoff = new Date(Date.now() - 7 * 864e5).toISOString();
+    const projetos = ['baixo', 'teclado', 'violao'];
+    let totalLicoes = 0;
+    const resumoTg: string[] = [];
+    for (const projeto of projetos) {
+      const cids = db.prepare("SELECT DISTINCT contato_id FROM mensagens WHERE projeto=? AND direcao='saida' AND criado_em>=? AND contato_id IS NOT NULL").all(projeto, cutoff) as any[];
+      if (!cids || cids.length < 3) continue; // pouco dado, pula
+      const buckets: Record<string, string[]> = { comprou: [], assistiu: [], sumiu: [] };
+      for (const row of cids) {
+        const cid = row.contato_id;
+        const comprou = db.prepare("SELECT 1 FROM transacoes WHERE contato_id=? AND criado_em>=? AND status NOT IN ('recusado','estornado','falhou','cancelado') AND valor>0 LIMIT 1").get(cid, cutoff);
+        const assistiu = db.prepare("SELECT 1 FROM vsl_eventos WHERE contato_id=? AND ts>=? AND pct>=85 LIMIT 1").get(cid, cutoff);
+        const msgs = db.prepare("SELECT direcao, texto FROM mensagens WHERE contato_id=? AND criado_em>=? AND direcao IN ('entrada','saida') ORDER BY criado_em ASC LIMIT 40").all(cid, cutoff) as any[];
+        if (!msgs || msgs.length < 2) continue;
+        const transc = msgs.map((m) => (m.direcao === 'entrada' ? 'LEAD: ' : 'AGENTE: ') + String(m.texto || '').replace(/\s+/g, ' ').slice(0, 300)).join('\n');
+        const bucket = comprou ? 'comprou' : (assistiu ? 'assistiu' : 'sumiu');
+        if (buckets[bucket].length < 15) buckets[bucket].push(transc);
+      }
+      const amostras = buckets.comprou.length + buckets.assistiu.length + buckets.sumiu.length;
+      if (amostras < 3) continue;
+      const blocos =
+        "### COMPROU (" + buckets.comprou.length + "):\n" + buckets.comprou.join("\n---\n") + "\n\n" +
+        "### ASSISTIU A VSL MAS NAO COMPROU (" + buckets.assistiu.length + "):\n" + buckets.assistiu.join("\n---\n") + "\n\n" +
+        "### NAO ASSISTIU / SUMIU / OBJECAO (" + buckets.sumiu.length + "):\n" + buckets.sumiu.join("\n---\n");
+      const sys = "Voce e um analista senior de vendas por mensagem (SDR/closer de curso de musica para igreja). "
+        + "Vou te dar conversas reais da ultima semana, agrupadas pelo RESULTADO. Compare os grupos e descubra "
+        + "o que o AGENTE fez que puxou pra venda/assistir a VSL, e o que afastou (ghosting/objecao nao contornada). "
+        + "Gere de 3 a 7 LICOES curtas, concretas e acionaveis pro agente aplicar nas proximas conversas "
+        + "(ex.: 'quando o lead diz que esta caro, reforce X antes de mandar o link'). Evite obviedades. "
+        + "NUNCA sugira prometer resultado/prazo nem inventar preco. Responda SOMENTE um array JSON: "
+        + "[{\"categoria\":\"...\",\"licao\":\"...\",\"evidencia\":\"...\"}]. Sem nenhum texto fora do JSON.";
+      let out = '';
+      try { const r = await _chamarLLM([{ role: 'system', content: sys }, { role: 'user', content: 'PROJETO: ' + projeto + '\n\n' + blocos.slice(0, 24000) }], '', 0.3, []); out = String((r && r.content) || ''); }
+      catch { continue; }
+      let licoes: any[] = [];
+      try { const m = out.match(/\[[\s\S]*\]/); licoes = JSON.parse(m ? m[0] : out); } catch { licoes = []; }
+      if (!Array.isArray(licoes) || !licoes.length) continue;
+      try { db.prepare("UPDATE closer_aprendizados SET ativo=0 WHERE projeto=? AND semana<>?").run(projeto, sem); } catch { /* */ }
+      const ins = db.prepare("INSERT INTO closer_aprendizados(id,criado_em,semana,projeto,categoria,licao,evidencia,ativo) VALUES(?,?,?,?,?,?,?,1)");
+      let n = 0;
+      for (const l of licoes.slice(0, 7)) {
+        const licao = String((l && l.licao) || '').trim();
+        if (!licao) continue;
+        try { ins.run(randomUUID(), agora(), sem, projeto, String((l && l.categoria) || '').slice(0, 40), licao.slice(0, 500), String((l && l.evidencia) || '').slice(0, 200)); n++; } catch { /* */ }
+      }
+      totalLicoes += n;
+      if (n) resumoTg.push(projeto + ': ' + n + ' licoes (' + buckets.comprou.length + ' compraram, ' + buckets.assistiu.length + ' assistiram, ' + buckets.sumiu.length + ' sumiram)');
+      try { delete _aprendCache[projeto]; } catch { /* */ }
+    }
+    try { db.prepare("INSERT OR REPLACE INTO closer_aprend_run(semana,criado_em,qtd) VALUES(?,?,?)").run(sem, agora(), totalLicoes); } catch { /* */ }
+    try { if (totalLicoes > 0) await tgEnviar('[IA] Aprendizado semanal do agente (' + sem + '):\n' + resumoTg.join('\n') + '\n\nO agente ja esta usando essas licoes nas conversas.'); } catch { /* */ }
+    try { console.log('[memoria-aprendizado] semana', sem, 'licoes:', totalLicoes); } catch { /* */ }
+  } catch (e: any) { try { console.log('[memoria-aprendizado] erro:', e && e.message); } catch { /* */ } }
+}
+// Agendador: checa a cada 6h; a trava por semana (closer_aprend_run) garante 1x/semana.
+setTimeout(() => { _aprendizadoSemanal().catch(() => { /* */ }); }, 20 * 60 * 1000);
+setInterval(() => { _aprendizadoSemanal().catch(() => { /* */ }); }, 6 * 60 * 60 * 1000);
+console.log('[memoria-aprendizado] bloco carregado (analise 1x/semana, injeta licoes no agente)');
+// ===================== [+memoria-aprendizado] fim =====================
 
 // ============================================================================
 // [jornada-regua 27/10] RÉGUA DO WEBINÁRIO "Jornada Tecladista – Chamado para Servir"
