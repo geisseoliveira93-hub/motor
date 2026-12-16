@@ -8714,6 +8714,19 @@ function _odTamanhoRemotoAsync(rel: string, cb: (n: number) => void): void {
   } catch { cb(0); }
 }
 function _odBaixarGrande(rel: string): Promise<string> {
+  // ===================== [+guard-pasta 16/12] =====================
+  // TRAVA ANTI-DISCO-CHEIO: NUNCA baixar pasta/base inteira do OneDrive.
+  // Um ref vazio ou de PASTA (sem extensao de arquivo no nome) fazia o rclone
+  // espelhar a BIBLIOTECA TODA pra /data/media/<hash>.part (dezenas de GB) e lotar
+  // o disco (e re-sincronizar toda madrugada). So baixa se for um ARQUIVO de verdade
+  // (nome com extensao). ADD-ONLY: nao muda nenhum download legitimo (todos tem .mp4/.mkv/.pdf/...).
+  const _rgRel = String(rel || '').trim();
+  const _rgNome = (_rgRel.split('/').pop() || '');
+  if (!_rgRel || !/\.[a-z0-9]{1,8}$/i.test(_rgNome)) {
+    try { console.log('[guard-pasta] BLOQUEADO download de pasta/base inteira do OneDrive:', JSON.stringify(rel)); } catch { /* */ }
+    return Promise.reject(new Error('od_ref_pasta_bloqueado'));
+  }
+  // ===================== [+guard-pasta] fim =====================
   const dest = _odDestPath(rel);
   try { if (fs.existsSync(dest) && fs.statSync(dest).size > 0) return Promise.resolve(dest); } catch { /* */ }
   const existente = _odBaixandoGrande.get(dest);
