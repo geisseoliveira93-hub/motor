@@ -925,7 +925,7 @@ export async function aplicarTelaFinalViaEdit(opts: { projeto: string; videoId: 
     // 2) clicar "Importar do vídeo" -> abre o modal "Escolha um vídeo específico"
     try { const imp = page.locator(selImportar).first(); await imp.waitFor({ state: 'visible', timeout: 8000 }); await imp.click({ timeout: 8000 }); } catch { /* ok */ }
     await delayHumano(1500, 2500);
-    try { await page.locator('ytcp-entity-card[role="option"], input[placeholder*="Pesquise nos seus" i]').first().waitFor({ state: 'visible', timeout: 12_000 }); } catch { /* ok */ }
+    try { await page.locator('ytcp-entity-card[role="option"], input[placeholder*="Pesquise nos seus" i], input[placeholder*="Pesquise os seus" i]').first().waitFor({ state: 'visible', timeout: 12_000 }); } catch { /* ok */ }
     await snap('tf-03-grade-videos');
 
     // 3) buscar o MOLDE pelo título no campo do modal (a grade filtra) e clicar no card certo pelo ID
@@ -936,7 +936,7 @@ export async function aplicarTelaFinalViaEdit(opts: { projeto: string; videoId: 
     const termo = tituloMolde.slice(0, 40);
     if (termo) {
       try {
-        const busca = page.locator('input[placeholder*="Pesquise nos seus" i], input[placeholder*="search your videos" i]').first();
+        const busca = page.locator('input[placeholder*="Pesquise nos seus" i], input[placeholder*="Pesquise os seus" i], input[placeholder*="search your videos" i]').first();
         await busca.waitFor({ state: 'visible', timeout: 8000 });
         await busca.click({ timeout: 5000 }).catch(() => { /* ok */ });
         await busca.fill(termo).catch(async () => { await page.keyboard.type(termo, { delay: 40 }).catch(() => { /* ok */ }); });
@@ -1010,6 +1010,9 @@ export async function aplicarVideoRelacionadoViaEdit(opts: { projeto: string; vi
   const screenshots: string[] = [];
   if (!projeto || !videoId || !ancoraId) return { ok: false, erro: 'projeto/videoId/ancoraId obrigatórios' };
   if (videoId === ancoraId) return { ok: false, erro: 'videoId == ancoraId (não aponta pra si mesmo)' };
+  // [+vr-placeholder-ptPT 16/12] canal Comunidade ficou com o Studio em pt-PT: o campo de busca do seletor
+  // tem placeholder "Pesquise OS seus vídeos" (nao "Pesquise NOS seus"), entao o seletor antigo nao achava
+  // o campo, nao digitava nada e o ancora nao aparecia. Agora o seletor casa tambem o placeholder pt-PT.
   // título do âncora via oEmbed PÚBLICO (confiável, sem token) — a grade do seletor filtra por título,
   // e a âncora é uma live antiga que NÃO está entre os ~50 recentes; sem o título a busca não acha.
   if (!ancoraTitulo) { try { const oe: any = await fetch('https://www.youtube.com/oembed?format=json&url=' + encodeURIComponent('https://youtu.be/' + ancoraId)); if (oe && oe.ok) { const oj: any = await oe.json(); ancoraTitulo = String((oj && oj.title) || '').trim(); } } catch { /* segue sem título */ } }
@@ -1068,7 +1071,7 @@ export async function aplicarVideoRelacionadoViaEdit(opts: { projeto: string; vi
       await delayHumano(1800, 2800);
       // detecta o modal pelo TÍTULO/busca (NÃO .first() amplo — há diálogos OCULTOS do Studio que davam falso-negativo)
       try { abriu = await page.locator(selModal).filter({ hasText: /escolha um v[íi]deo|choose a video|selecione um v[íi]deo|select a video/i }).first().isVisible({ timeout: 2500 }); } catch { abriu = false; }
-      if (!abriu) { try { abriu = await page.locator('input[placeholder*="Pesquise nos seus" i], input[placeholder*="search your videos" i]').first().isVisible({ timeout: 1500 }); } catch { abriu = false; } }
+      if (!abriu) { try { abriu = await page.locator('input[placeholder*="Pesquise nos seus" i], input[placeholder*="Pesquise os seus" i], input[placeholder*="search your videos" i]').first().isVisible({ timeout: 1500 }); } catch { abriu = false; } }
       if (!abriu) await snap('vr-02-tentativa-abrir-' + (i + 1));
     }
     await snap('vr-02-modal');
@@ -1082,7 +1085,7 @@ export async function aplicarVideoRelacionadoViaEdit(opts: { projeto: string; vi
     // 3) busca pelo TÍTULO do âncora (clica o campo e digita; o picker filtra por título)
     if (ancoraTitulo) {
       try {
-        const campo = escopo.locator('input[placeholder*="Pesquise nos seus" i], input[placeholder*="search your videos" i]').first();
+        const campo = escopo.locator('input[placeholder*="Pesquise nos seus" i], input[placeholder*="Pesquise os seus" i], input[placeholder*="search your videos" i]').first();
         await campo.waitFor({ state: 'visible', timeout: 8000 });
         await campo.click({ timeout: 5000 }).catch(() => { /* ok */ });
         await campo.fill(ancoraTitulo.slice(0, 40)).catch(async () => { await page.keyboard.type(ancoraTitulo.slice(0, 40), { delay: 40 }).catch(() => { /* ok */ }); });
@@ -1115,7 +1118,7 @@ export async function aplicarVideoRelacionadoViaEdit(opts: { projeto: string; vi
       for (const termo of _termos) {
         if (escolheu) break;
         try {
-          const campo = escopo.locator('input[placeholder*="Pesquise nos seus" i], input[placeholder*="search your videos" i]').first();
+          const campo = escopo.locator('input[placeholder*="Pesquise nos seus" i], input[placeholder*="Pesquise os seus" i], input[placeholder*="search your videos" i]').first();
           await campo.click({ timeout: 4000 }).catch(() => { /* ok */ });
           await campo.fill('').catch(() => { /* ok */ });
           await delayHumano(300, 600);
@@ -1375,12 +1378,12 @@ export async function aplicarTrocaLinkViaEdit(opts: { projeto: string; videoId: 
     if (!moldeId) return { ok: false, erro: 'sem molde definido para ' + projeto, debug: { deletados }, proxyUsado, screenshots };
     try { await page.locator('text=/importar do v[íi]deo|import from video/i').first().click({ timeout: 8000 }); } catch { /* ok */ }
     await delayHumano(1500, 2500);
-    try { await page.locator('ytcp-entity-card[role="option"], input[placeholder*="Pesquise nos seus" i]').first().waitFor({ state: 'visible', timeout: 12_000 }); } catch { /* ok */ }
+    try { await page.locator('ytcp-entity-card[role="option"], input[placeholder*="Pesquise nos seus" i], input[placeholder*="Pesquise os seus" i]').first().waitFor({ state: 'visible', timeout: 12_000 }); } catch { /* ok */ }
     let titulo = '';
     try { const oe: any = await fetch('https://www.youtube.com/oembed?format=json&url=' + encodeURIComponent('https://youtu.be/' + moldeId)); if (oe && oe.ok) { const oj: any = await oe.json(); titulo = String((oj && oj.title) || '').trim(); } } catch { /* ok */ }
     const termo = titulo.slice(0, 40);
     if (termo) {
-      try { const busca = page.locator('input[placeholder*="Pesquise nos seus" i], input[placeholder*="search your videos" i]').first(); await busca.waitFor({ state: 'visible', timeout: 8000 }); await busca.click({ timeout: 5000 }).catch(() => { /* ok */ }); await busca.fill(termo).catch(() => { /* ok */ }); await delayHumano(600, 1000); await page.keyboard.press('Enter').catch(() => { /* ok */ }); } catch { /* ok */ }
+      try { const busca = page.locator('input[placeholder*="Pesquise nos seus" i], input[placeholder*="Pesquise os seus" i], input[placeholder*="search your videos" i]').first(); await busca.waitFor({ state: 'visible', timeout: 8000 }); await busca.click({ timeout: 5000 }).catch(() => { /* ok */ }); await busca.fill(termo).catch(() => { /* ok */ }); await delayHumano(600, 1000); await page.keyboard.press('Enter').catch(() => { /* ok */ }); } catch { /* ok */ }
       await delayHumano(3000, 4200);
     }
     let escolheu = false;
