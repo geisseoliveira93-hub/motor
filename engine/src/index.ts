@@ -9227,7 +9227,10 @@ app.post('/disparo/enviar-multi', async (req, res) => {
         for (const jid of (a.grupos || [])) {
           if (p.validarAdmin === false) { assigns.push({ jid: String(jid), instancia: inst }); continue; }
           const adm = await _gruposAdmins(String(jid), [inst]);
-          if (adm[inst]) assigns.push({ jid: String(jid), instancia: inst });
+          // [+fallback-instancia-grupo 16/12] @lid esconde o numero -> admin volta vazio mesmo sendo admin.
+          // Se a Evolution nao conseguiu determinar NENHUM admin nosso, confia na atribuicao explicita do usuario;
+          // so pula quando ela DEVOLVEU admins mas o nosso numero nao estava entre eles (nao-admin de verdade).
+          if (adm[inst] || !Object.keys(adm).length) assigns.push({ jid: String(jid), instancia: inst });
           else pulados.push({ jid, instancia: inst, motivo: 'nao_admin' });
         }
       }
@@ -9237,7 +9240,18 @@ app.post('/disparo/enviar-multi', async (req, res) => {
       const carga: Record<string, number> = {}; numeros.forEach((n: string) => carga[n] = 0);
       for (const jid of (p.grupos || [])) {
         const adm = await _gruposAdmins(String(jid), numeros);
-        const validos = numeros.filter((n: string) => adm[n]);
+        let validos = numeros.filter((n: string) => adm[n]);
+        // [+fallback-instancia-grupo 16/12] O WhatsApp passou a esconder o numero dos participantes (@lid),
+        // entao a checagem de admin pela Evolution volta VAZIA mesmo o numero SENDO admin -> o disparo travava
+        // com "nenhum grupo atribuido". Fallback: usa a instancia JA salva do grupo (grupos_wpp.instancia = o
+        // numero que sincronizou/ve o grupo) quando ela esta entre os numeros escolhidos. Nao depende do admin.
+        if (!validos.length) {
+          try {
+            const _gi: any = db.prepare(`SELECT instancia FROM grupos_wpp WHERE id=? LIMIT 1`).get(String(jid));
+            const _inst = _gi && _gi.instancia ? String(_gi.instancia) : '';
+            if (_inst && numeros.indexOf(_inst) >= 0) validos = [_inst];
+          } catch { /* fallback best-effort */ }
+        }
         if (!validos.length) { pulados.push({ jid, motivo: 'nenhum_numero_admin' }); continue; }
         validos.sort((a: string, b: string) => (carga[a] - carga[b]));
         const esc = validos[0]; carga[esc]++;
