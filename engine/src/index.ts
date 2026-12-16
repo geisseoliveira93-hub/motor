@@ -19158,6 +19158,42 @@ console.log('[+obs-audiencia] rota /obs/audiencia carregada (audiencia ao vivo Y
 })();
 // ===================== [+painel-funil] fim =====================
 
+// ===================== [+faxina-media 16/12] limpeza automatica do cache de video =====================
+// Quando o disco de /data passa de FAXINA_PCT%, apaga o cache FRIO de /data/media
+// (arquivos nao lidos ha +1 dia, por atime) pra nunca mais encher e derrubar lives/bot.
+// Mesmo corte seguro que ja usamos na mao: nao toca no que as lives/VSL estao servindo agora.
+// ADD-ONLY, best-effort TOTAL: nunca quebra nada. Roda ~15min apos subir e a cada 30min.
+(function () {
+  try {
+    const _cp: any = require('child_process');
+    const _fs: any = require('fs');
+    const FAXINA_PCT = 85;
+    const MEDIA_DIR = '/data/media';
+    function _discoPct(): number {
+      try {
+        const out = String(_cp.execSync('df -P /data | tail -1', { timeout: 10000 }));
+        const m = out.match(/(\d+)%/);
+        return m ? Number(m[1]) : 0;
+      } catch { return 0; }
+    }
+    function _faxina(): void {
+      try {
+        if (!_fs.existsSync(MEDIA_DIR)) return;
+        const antes = _discoPct();
+        if (antes < FAXINA_PCT) return;
+        try { _cp.execSync('find ' + MEDIA_DIR + ' -type f -atime +1 -delete 2>/dev/null', { timeout: 150000 }); } catch { /* */ }
+        const depois = _discoPct();
+        console.log('[faxina-media] disco ' + antes + '% -> ' + depois + '% (apagou cache frio)');
+        try { tgEnviar('\u{1F9F9} <b>Faxina automatica</b>\nO disco estava em ' + antes + '%. Limpei o cache de video frio e caiu pra ' + depois + '%. As lives e apresentacoes nao foram tocadas; o cache apagado se re-baixa sozinho.').catch(() => { /* */ }); } catch { /* */ }
+      } catch { /* faxina best-effort */ }
+    }
+    setTimeout(_faxina, 15 * 60 * 1000);
+    setInterval(_faxina, 30 * 60 * 1000);
+    console.log('[faxina-media] bloco carregado (limite ' + FAXINA_PCT + '% em /data)');
+  } catch (e: any) { console.log('[faxina-media] erro no bloco (seguindo):', e && e.message ? e.message : e); }
+})();
+// ===================== [+faxina-media] fim =====================
+
 // ============================================================================
 // [jornada-regua 27/10] RÉGUA DO WEBINÁRIO "Jornada Tecladista – Chamado para Servir"
 // ----------------------------------------------------------------------------
