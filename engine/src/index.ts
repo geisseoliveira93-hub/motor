@@ -19226,7 +19226,11 @@ console.log('[+obs-audiencia] rota /obs/audiencia carregada (audiencia ao vivo Y
         if (!_fs.existsSync(MEDIA_DIR)) return;
         const antes = _discoPct();
         if (antes < FAXINA_PCT) return;
-        try { _cp.execSync('find ' + MEDIA_DIR + ' -type f -atime +1 -delete 2>/dev/null', { timeout: 150000 }); } catch { /* */ }
+        // [+faxina-maxdepth 16/12] SO apaga o cache SOLTO na raiz de /data/media (arquivos hash regeneraveis,
+        // que o motor re-baixa sozinho do OneDrive no 1o acesso). -maxdepth 1 PROTEGE as subpastas academy/
+        // (cifras, capas, audio), fixas/ etc. = conteudo PERMANENTE da area do aluno que NAO se re-baixa sozinho.
+        // (Foi a varredura SEM maxdepth que apagou as cifras dos alunos na limpeza de disco.)
+        try { _cp.execSync('find ' + MEDIA_DIR + ' -maxdepth 1 -type f -atime +1 -delete 2>/dev/null', { timeout: 150000 }); } catch { /* */ }
         const depois = _discoPct();
         console.log('[faxina-media] disco ' + antes + '% -> ' + depois + '% (apagou cache frio)');
         try { tgEnviar('\u{1F9F9} <b>Faxina automatica</b>\nO disco estava em ' + antes + '%. Limpei o cache de video frio e caiu pra ' + depois + '%. As lives e apresentacoes nao foram tocadas; o cache apagado se re-baixa sozinho.').catch(() => { /* */ }); } catch { /* */ }
