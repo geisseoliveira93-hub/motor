@@ -3170,6 +3170,13 @@ app.get('/p/:slug', (req, res) => {
     const _htmlEs = String(p.html || '').replace(/("projeto":")[^"]*(")/g, '$1bajista$2').replace(/(snippet\.js\?projeto=)[a-z0-9_-]+/gi, '$1bajista');
     return res.type('html').send(_injetarBannerLgpd(_injetarTrackPagina(_wrapPagina(_htmlEs, p), 'bajista')));
   }
+  // [+bajista-pixel-en 16/12] a pagina bajista-pro-en e do produto INGLES (EUA/LATAM dolar, Hotmart 8954222):
+  // forca o projeto de rastreio ISOLADO "bajistaus" (pixel US 1680641533722513 + CAPI), igual ao tratamento ES
+  // acima, pra NAO sujar o pixel BR do baixo nem o ES. So troca o pixel DESTA pagina. ADD-ONLY/idempotente.
+  if (String(req.params.slug) === 'bajista-pro-en') {
+    const _htmlEn = String(p.html || '').replace(/("projeto":")[^"]*(")/g, '$1bajistaus$2').replace(/(snippet\.js\?projeto=)[a-z0-9_-]+/gi, '$1bajistaus');
+    return res.type('html').send(_injetarBannerLgpd(_injetarTrackPagina(_wrapPagina(_htmlEn, p), 'bajistaus')));
+  }
   res.type('html').send(_injetarBannerLgpd(_injetarTrackPagina(_wrapPagina(String(p.html || ''), p), p.projeto)));
 });
 // [+links-antigos-2 07/12] Links ANTIGOS da Sellflux no formato /2/<slug> (ex.: a tela final dos vídeos do YouTube
@@ -16366,9 +16373,14 @@ app.post('/webhook/hotmart', async (req: any, res: any) => {
     const _pid = String((prod && (prod.id || prod.ucode)) || '').trim();
     const eMapa = /mapa de la|vive la palabra|palabra|biblia/i.test(produtoNome) || _pid === '8887542';
     const projRastreio = eMapa ? 'mapa' : 'bajista';
+    // [+bajista-en 16/12] oferta INGLESA (EUA, off=ycva0msd): CAPI no pixel US "bajistaus" + mensagem em ingles.
+    // Qualquer outra oferta (LATAM baxuos8l, MX o7ftoj5t/uwxdh1rw, ou ES) mantem o comportamento espanhol atual.
+    const _ofertaCod = String((d.purchase && d.purchase.offer && (d.purchase.offer.code || d.purchase.offer.key)) || '').trim();
+    const _ehBajistaEn = _ofertaCod === 'ycva0msd';
+    const _projRastreioFinal = _ehBajistaEn ? 'bajistaus' : projRastreio;
     const _valorC = Math.round(Number((d.purchase && d.purchase.price && ((d.purchase.price as any).value ?? d.purchase.price)) || (d.purchase && d.purchase.full_price && d.purchase.full_price.value) || 0) * 100) || null;
     const _fbclidHot: string | null = (() => { try { let _f = _fbclidDoPayload(b) || ''; if (!_f) { const _sckH = String((d.purchase && (d.purchase.sckPaymentLink || (d.purchase as any).sck)) || '').trim(); if (/^mrfbc_/.test(_sckH)) _f = _sckH.replace(/^mrfbc_/, ''); } return _f || null; } catch { return null; } })(); // [+hotmart-fbc 26/11] fbclid do clique (sck=mrfbc_<fbclid> encaminhado pela pagina, ou payload)
-    const _capiPurchase = async (): Promise<void> => { try { if (capiPurchaseIsolado) await capiPurchaseIsolado(projRastreio, { email, telefone, valorCentavos: _valorC, produto: produtoNome, eventId: pedido, externalId: email || telefone || null, fbclid: _fbclidHot }); } catch { /* CAPI best-effort */ } };
+    const _capiPurchase = async (): Promise<void> => { try { if (capiPurchaseIsolado) await capiPurchaseIsolado(_projRastreioFinal, { email, telefone, valorCentavos: _valorC, produto: produtoNome, eventId: pedido, externalId: email || telefone || null, fbclid: _fbclidHot }); } catch { /* CAPI best-effort */ } };
     const _evCat = classificaPagamento('guru', statusRaw); // Hotmart: approved / refunded / chargeback / canceled / expired / abandoned
     try { _hotmartLog(aprovado ? 'aprovado' : _evCat, email, telefone, produtoNome, statusRaw); } catch { /* */ }
     if (!aprovado) {
@@ -16454,12 +16466,18 @@ app.post('/webhook/hotmart', async (req: any, res: any) => {
     const link = _AREA_URL + '/area/entrar/' + tok;
     const primeiro = (nome.split(' ')[0] || '').trim();
     const ola = primeiro ? ('Hola ' + primeiro + '!') : 'Hola!';
+    const _olaEn = primeiro ? ('Hi ' + primeiro + '!') : 'Hi!'; // [+bajista-en 16/12]
     try { const _sa: any = db.prepare(`SELECT id, senha_hash FROM academy_matriculas WHERE lower(email)=?`).get(email); if (_sa && _sa.id && !_sa.senha_hash) { db.prepare(`UPDATE academy_matriculas SET senha_hash=?, senha_plana=? WHERE id=?`).run(_acHash('melodias123'), 'melodias123', _sa.id); } } catch { /* [+bajista-acesso-es-senha] senha padrao melodias123 p/ login por e-mail */ }
-    const msgWa = ola + ' Bienvenido al Metodo Bajista Pro! Ya tienes acceso. Entra con este enlace (un clic, sin contrasena):\n' + link + '\n\nSi prefieres entrar por el sitio:\nSitio: areadoaluno.melodiaseriffs.com.br\nE-mail: ' + email + '\nContrasena: melodias123\n\nCualquier duda, escribeme por aqui. A tocar!';
+    const msgWa = _ehBajistaEn
+      ? (_olaEn + ' Welcome to the Bassist Pro Method! Your access is ready. Log in with this link (one click, no password):\n' + link + '\n\nIf you prefer the website:\nSite: areadoaluno.melodiaseriffs.com.br\nEmail: ' + email + '\nPassword: melodias123\n\nSee you inside!')
+      : (ola + ' Bienvenido al Metodo Bajista Pro! Ya tienes acceso. Entra con este enlace (un clic, sin contrasena):\n' + link + '\n\nSi prefieres entrar por el sitio:\nSitio: areadoaluno.melodiaseriffs.com.br\nE-mail: ' + email + '\nContrasena: melodias123\n\nCualquier duda, escribeme por aqui. A tocar!');
     if (telefone) { try { await enviarTexto('baixo' as any, telefone, msgWa, 'Baixo'); } catch { /* best-effort */ } }
     try {
-      const html = '<div style="font-family:Arial,sans-serif;font-size:15px;color:#222;line-height:1.6"><p>' + ola + '</p><p>Bienvenido al <b>Metodo Bajista Pro</b>! Ya tienes acceso a la plataforma.</p><p><a href="' + link + '" style="display:inline-block;background:#1f8a52;color:#fff;padding:12px 20px;border-radius:8px;text-decoration:none;font-weight:bold">Acceder a mis clases</a></p><p>O copia este enlace: ' + link + '</p><p>Si prefieres entrar por el sitio:<br>Sitio: areadoaluno.melodiaseriffs.com.br<br>E-mail: ' + email + '<br>Contrasena: melodias123</p><p>Cualquier duda, responde a este correo. A tocar!</p></div>';
-      _emailFilaEnfileirar('baixo', email, 'Tu acceso al Metodo Bajista Pro', html);
+      const _assuntoBaj = _ehBajistaEn ? 'Your access to the Bassist Pro Method' : 'Tu acceso al Metodo Bajista Pro';
+      const html = _ehBajistaEn
+        ? ('<div style="font-family:Arial,sans-serif;font-size:15px;color:#222;line-height:1.6"><p>' + _olaEn + '</p><p>Welcome to the <b>Bassist Pro Method</b>! Your access is ready.</p><p><a href="' + link + '" style="display:inline-block;background:#1f8a52;color:#fff;padding:12px 20px;border-radius:8px;text-decoration:none;font-weight:bold">Access your course</a></p><p>Or copy this link: ' + link + '</p><p>If you prefer the website:<br>Site: areadoaluno.melodiaseriffs.com.br<br>Email: ' + email + '<br>Password: melodias123</p><p>See you inside!</p></div>')
+        : ('<div style="font-family:Arial,sans-serif;font-size:15px;color:#222;line-height:1.6"><p>' + ola + '</p><p>Bienvenido al <b>Metodo Bajista Pro</b>! Ya tienes acceso a la plataforma.</p><p><a href="' + link + '" style="display:inline-block;background:#1f8a52;color:#fff;padding:12px 20px;border-radius:8px;text-decoration:none;font-weight:bold">Acceder a mis clases</a></p><p>O copia este enlace: ' + link + '</p><p>Si prefieres entrar por el sitio:<br>Sitio: areadoaluno.melodiaseriffs.com.br<br>E-mail: ' + email + '<br>Contrasena: melodias123</p><p>Cualquier duda, responde a este correo. A tocar!</p></div>');
+      _emailFilaEnfileirar('baixo', email, _assuntoBaj, html);
     } catch { /* email best-effort */ }
     return res.json({ ok: true, entregue: true, email });
   } catch (e: any) { try { return res.json({ ok: true, erro: String((e && e.message) || e) }); } catch { return; } }
