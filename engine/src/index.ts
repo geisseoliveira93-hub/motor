@@ -1494,6 +1494,7 @@ app.use((req, res, next) => {
   if (req.path === '/area' || req.path.startsWith('/area/')) return next(); // [B] area de membros (auth propria por cookie)
   if (req.path === '/academy/audio-push' || req.path.startsWith('/academy/audio-push/')) return next(); // [B.16] upload/lista de audio da aula — gate por AUDIO_PUSH_TOKEN (nao usa ENGINE_API_KEY)
   if (req.path === '/painel/trafego' || req.path === '/painel/trafego/dados') return next(); // [painel-trafego] painel web so-leitura: trava propria por token ?k= (NAO liberar /painel/token, que e admin)
+  if (req.path === '/painel/funil' || req.path === '/painel/funil/dados') return next(); // [+painel-funil 16/12] painel do funil so-leitura por token ?k=
   const ip = ipDoReq(req);
   const agora2 = Date.now();
   const reg = falhasAuth.get(ip);
@@ -5682,6 +5683,19 @@ function _apresExtraPrompt(projeto: string): string {
   L.push('Se a pessoa escolheu o GUIA (fundamentos) e perguntar preco ao terminar, encaminhe pro Ezequias (transferir_fila) - o empilhamento automatico e so do Curso e Mentoria.');
   L.push('Nunca use "ce"; use "voce". Mantenha o tom natural (ta, pra, ne). Uma pergunta por vez.');
   L.push('===== FIM DO AJUSTE 14/12 =====');
+  // [+closer 16/12] ADD-ONLY: SPIN, link so pelo sistema, handoff humano, anti-promessa, ritmo/anti-spam
+  L.push('===== AJUSTE 16/12 (CLOSER - VALE SOBRE TUDO ACIMA) =====');
+  L.push('QUALIFICACAO (antes de qualquer oferta/apresentacao), nesta ordem e UMA pergunta por mensagem - nunca varias perguntas juntas:');
+  L.push('  1) SITUACAO: o que a pessoa toca/estuda hoje e como serve na igreja (ha quanto tempo, qual instrumento, se ja toca em algum ministerio).');
+  L.push('  2) PROBLEMA: qual a maior dificuldade dela hoje pra tocar o que quer.');
+  L.push('  3) O QUE CUSTA: o que essa dificuldade atrapalha na pratica (nao consegue acompanhar o louvor, trava na hora de tocar na igreja, ja pensou em desistir).');
+  L.push('  4) So depois que a dor estiver clara, siga pro PASSO 1 da apresentacao. Se a pessoa ja chegou com a dor clara, NAO repita perguntas - avance.');
+  L.push('LINKS: voce NUNCA cola link no meio do texto. Quem envia a apresentacao e a oferta e o SISTEMA (agendar_apresentacao / enviar_empilhamento), sempre em linha propria. Se precisar levar a pessoa pra algum lugar e nao tiver ferramenta pra isso, use transferir_fila - nunca invente um link.');
+  L.push('HANDOFF: chame transferir_fila (e PARE de responder esse lead) em qualquer destes casos: reclamacao, pedido de reembolso, problema ou duvida de pagamento, pedido explicito de falar com uma pessoa/humano, ou assunto que voce nao sabe responder e nao esta na sua base. Nunca invente resposta: se nao sabe, transfere.');
+  L.push('Se o Ezequias (humano) ja entrou respondendo na conversa, FIQUE CALADO e nao atropele - deixe ele conduzir.');
+  L.push('NUNCA prometa resultado garantido nem prazo seu como garantia (ex.: "voce vai tocar em X dias"). Fale em POSSIBILIDADE, nunca em garantia. A unica referencia de tempo/preco/bonus/condicao que voce pode citar e a que ja esta na oferta oficial (apresentacao/empilhamento) - nada alem disso, e nao invente desconto.');
+  L.push('RITMO: uma mensagem por vez, sem encher de pergunta e sem insistir. Se a pessoa pedir pra parar / nao quero / cancelar / sem interesse, pare na hora, agradeca com gentileza e NAO mande mais nada.');
+  L.push('===== FIM DO AJUSTE 16/12 =====');
   return '\n\n' + L.join('\n') + '\n';
 }
 function _apresAgendar(projeto: string, conversa: any, args: any): any {
@@ -5808,6 +5822,12 @@ async function processarMensagemAgente(projeto: string, telefone: string, texto:
     } catch { /* antiflood best-effort */ }
   }
   historico.push({ role: 'user', content: texto });
+  // [+closer 16/12] ADD-ONLY: pessoa pediu pra parar -> cancela os follow-ups da apresentacao (anti-spam)
+  try {
+    if (contatoId && /(^|\s)(parar|pare|sair|remover|cancelar|descadastr|n[ãa]o quero|nao quero|sem interesse|me tira|para de mandar)(\s|$|[.,!?])/i.test(String(texto || ''))) {
+      db.prepare("UPDATE apresentacao_envios SET status='cancelado', erro='opt_out', enviado_em=? WHERE contato_id=? AND status='pendente'").run(agora(), contatoId);
+    }
+  } catch { /* opt-out apres best-effort */ }
   // [lembretes-sessao] guarda a instância que atendeu o lead p/ os lembretes saírem pelo MESMO número
   try { if (opts && opts.instancia) (conversa as any).instancia = String(opts.instancia); } catch { /* best-effort */ }
 
@@ -19019,6 +19039,124 @@ console.log('[+obs-audiencia] rota /obs/audiencia carregada (audiencia ao vivo Y
   } catch (e: any) { console.log('[painel-trafego] erro no bloco (seguindo):', e && e.message ? e.message : e); }
 })();
 // ===================== [+painel-trafego] fim =====================
+
+// ===================== [+painel-funil 16/12] painel do funil (resumo) =====================
+(function () {
+  try {
+    const _funilTok = (): string => String((CONFIG as any).painelTrafegoToken || '');
+    try { db.exec("CREATE TABLE IF NOT EXISTS funil_ig_dia (dia TEXT, projeto TEXT, enviados INTEGER DEFAULT 0, atualizado_em TEXT, PRIMARY KEY(dia,projeto))"); } catch { /* */ }
+    const _apresVslIds: string[] = (() => { try { const s = new Set<string>(); for (const k of Object.keys(APRES_CFG)) { const c = (APRES_CFG as any)[k] || {}; if (c.vslMentoria) s.add(c.vslMentoria); if (c.vslGuia) s.add(c.vslGuia); } return Array.from(s); } catch { return []; } })();
+    const _diaBRT = (col: string): string => "substr(datetime(" + col + ",'-3 hours'),1,10)";
+    const _hojeBRT = (): string => new Date(Date.now() - 3 * 3600000).toISOString().slice(0, 10);
+
+    function _funilDados(de: string, ate: string): any {
+      const dias: Record<string, any> = {};
+      const get = (d: string) => { if (!dias[d]) dias[d] = { dia: d, wa: 0, ig: 0, apres_ag: 0, apres_env: 0, assistiu: 0 }; return dias[d]; };
+      try { const rows = db.prepare("SELECT " + _diaBRT('enviado_em') + " d, COUNT(*) n FROM agencia_prospeccao WHERE enviado_em IS NOT NULL AND status IN ('enviado','respondido','opt_out') AND " + _diaBRT('enviado_em') + " BETWEEN ? AND ? GROUP BY d").all(de, ate) as any[]; for (const r of rows) get(r.d).wa = Number(r.n || 0); } catch { /* */ }
+      try { const rows = db.prepare("SELECT dia d, SUM(enviados) n FROM funil_ig_dia WHERE dia BETWEEN ? AND ? GROUP BY dia").all(de, ate) as any[]; for (const r of rows) get(r.d).ig = Number(r.n || 0); } catch { /* */ }
+      try { const rows = db.prepare("SELECT " + _diaBRT('criado_em') + " d, COUNT(DISTINCT contato_id) n FROM apresentacao_envios WHERE tipo='envio' AND " + _diaBRT('criado_em') + " BETWEEN ? AND ? GROUP BY d").all(de, ate) as any[]; for (const r of rows) get(r.d).apres_ag = Number(r.n || 0); } catch { /* */ }
+      try { const rows = db.prepare("SELECT " + _diaBRT('enviado_em') + " d, COUNT(DISTINCT contato_id) n FROM apresentacao_envios WHERE tipo='envio' AND status='enviado' AND enviado_em IS NOT NULL AND " + _diaBRT('enviado_em') + " BETWEEN ? AND ? GROUP BY d").all(de, ate) as any[]; for (const r of rows) get(r.d).apres_env = Number(r.n || 0); } catch { /* */ }
+      if (_apresVslIds.length) { try { const ph = _apresVslIds.map(() => '?').join(','); const rows = db.prepare("SELECT " + _diaBRT('ts') + " d, COUNT(DISTINCT contato_id) n FROM vsl_eventos WHERE vsl_id IN (" + ph + ") AND pct>=85 AND " + _diaBRT('ts') + " BETWEEN ? AND ? GROUP BY d").all(..._apresVslIds, de, ate) as any[]; for (const r of rows) get(r.d).assistiu = Number(r.n || 0); } catch { /* */ } }
+      const lista = Object.keys(dias).sort().map((k) => dias[k]);
+      const tot: any = { wa: 0, ig: 0, apres_ag: 0, apres_env: 0, assistiu: 0 };
+      for (const d of lista) { tot.wa += d.wa; tot.ig += d.ig; tot.apres_ag += d.apres_ag; tot.apres_env += d.apres_env; tot.assistiu += d.assistiu; }
+      let waResp = 0; try { waResp = (db.prepare("SELECT COUNT(*) n FROM agencia_prospeccao WHERE status='respondido'").get() as any).n || 0; } catch { /* */ }
+      const porInstr: any[] = [];
+      try {
+        for (const proj of Object.keys(APRES_CFG)) {
+          const env = (db.prepare("SELECT COUNT(DISTINCT contato_id) n FROM apresentacao_envios WHERE tipo='envio' AND status='enviado' AND enviado_em IS NOT NULL AND projeto=? AND " + _diaBRT('enviado_em') + " BETWEEN ? AND ?").get(proj, de, ate) as any).n || 0;
+          const c = (APRES_CFG as any)[proj] || {}; const vids = [c.vslMentoria, c.vslGuia].filter(Boolean);
+          let ass = 0; if (vids.length) { const ph = vids.map(() => '?').join(','); ass = (db.prepare("SELECT COUNT(DISTINCT contato_id) n FROM vsl_eventos WHERE vsl_id IN (" + ph + ") AND pct>=85 AND " + _diaBRT('ts') + " BETWEEN ? AND ?").get(...vids, de, ate) as any).n || 0; }
+          porInstr.push({ projeto: proj, apres_env: env, assistiu: ass });
+        }
+      } catch { /* */ }
+      return { ok: true, de, ate, dias: lista, totais: Object.assign(tot, { prosp: tot.wa + tot.ig, wa_respondido: waResp }), porInstrumento: porInstr };
+    }
+
+    // recebe o numero diario do Instagram (do app do PC) — x-api-key
+    app.post('/funil/ig-ping', (req: any, res: any) => {
+      if (String(req.headers['x-api-key'] || '') !== ENGINE_API_KEY) return res.status(403).json({ ok: false, erro: 'acesso' });
+      try {
+        const b = req.body || {}; const projeto = String(b.projeto || '').toLowerCase(); const enviados = Math.max(0, Number(b.enviados) || 0);
+        const dia = /^\d{4}-\d{2}-\d{2}$/.test(String(b.dia || '')) ? String(b.dia) : _hojeBRT();
+        if (!projeto) return res.status(400).json({ ok: false, erro: 'sem_projeto' });
+        db.prepare("INSERT INTO funil_ig_dia(dia,projeto,enviados,atualizado_em) VALUES(?,?,?,?) ON CONFLICT(dia,projeto) DO UPDATE SET enviados=excluded.enviados, atualizado_em=excluded.atualizado_em").run(dia, projeto, enviados, agora());
+        res.json({ ok: true, dia, projeto, enviados });
+      } catch (e: any) { res.status(500).json({ ok: false, erro: String(e && e.message || e) }); }
+    });
+
+    // JSON do painel (?k=)
+    app.get('/painel/funil/dados', (req: any, res: any) => {
+      if (!_funilTok() || String(req.query.k || '') !== _funilTok()) return res.status(403).json({ ok: false, erro: 'acesso' });
+      try {
+        let de = String(req.query.de || ''); let ate = String(req.query.ate || '');
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(de) || !/^\d{4}-\d{2}-\d{2}$/.test(ate)) { const dd = Math.min(90, Math.max(1, Number(req.query.dias) || 14)); const a = new Date(Date.now() - 3 * 3600000); ate = a.toISOString().slice(0, 10); de = new Date(a.getTime() - (dd - 1) * 86400000).toISOString().slice(0, 10); }
+        if (de > ate) { const t = de; de = ate; ate = t; }
+        res.json(_funilDados(de, ate));
+      } catch (e: any) { res.status(500).json({ ok: false, erro: String(e && e.message || e) }); }
+    });
+
+    // pagina HTML (?k=)
+    app.get('/painel/funil', (req: any, res: any) => {
+      if (!_funilTok() || String(req.query.k || '') !== _funilTok()) return res.status(403).type('html').send('<!doctype html><meta charset="utf-8"><body style="font-family:sans-serif;background:#0e0f14;color:#eee;padding:48px;text-align:center">Link invalido ou expirado.</body>');
+      res.type('html').send(_funilHtml());
+    });
+
+    const _funilHtml = (): string => {
+      return '<!doctype html><html lang="pt-BR"><head><meta charset="utf-8">'
+        + '<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">'
+        + '<title>Funil — Melodias e Riffs</title>'
+        + '<style>'
+        + ':root{--bg:#0f1216;--card:#161b22;--fg:#e9eef5;--mut:#93a1b3;--line:#26303b;--ac:#4aa3f0;--gr:#4cc08c;--am:#e9ad51}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;font-variant-numeric:tabular-nums}.wrap{max-width:960px;margin:0 auto;padding:18px 16px 54px}.top{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;margin-bottom:16px}h1{font-size:17px;margin:0;font-weight:800}.sub{font-size:11.5px;color:var(--mut);margin-top:2px}.ctl{display:flex;gap:7px;flex-wrap:wrap;align-items:center}.sel{background:var(--card);border:1px solid var(--line);border-radius:10px;color:var(--fg);font-size:12.5px;font-weight:600;padding:8px 10px}.btn{background:var(--ac);border:1px solid var(--ac);color:#06131f;border-radius:10px;font-size:12.5px;font-weight:800;padding:8px 12px;cursor:pointer}.btn2{background:var(--card);border:1px solid var(--line);color:var(--fg);border-radius:10px;font-size:12.5px;font-weight:700;padding:8px 11px;cursor:pointer}.dt{padding:7px 9px;color-scheme:dark;max-width:150px}.dsep{color:var(--mut);font-size:12px;align-self:center}.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:11px;margin-bottom:14px}@media(max-width:620px){.grid{grid-template-columns:1fr 1fr}}.kpi{background:var(--card);border:1px solid var(--line);border-radius:13px;padding:13px 14px}.kpi .l{font-size:10px;color:var(--mut);font-weight:600;text-transform:uppercase;letter-spacing:.07em}.kpi .v{font-size:22px;font-weight:800;margin-top:7px;line-height:1}.kpi .s{font-size:10.5px;color:var(--mut);margin-top:5px}.panel{background:var(--card);border:1px solid var(--line);border-radius:15px;padding:15px 16px;margin-bottom:12px}.panel h2{font-size:13px;margin:0 0 13px;font-weight:700}.fn{display:flex;flex-direction:column;gap:9px}.fr{display:flex;align-items:center;gap:10px}.fr .lab{width:120px;font-size:12px;color:var(--mut);flex:none}.fr .bar{height:22px;border-radius:7px;background:linear-gradient(90deg,var(--ac),#2d6fb0);min-width:2px}.fr .val{font-size:13px;font-weight:800}table{width:100%;border-collapse:collapse;font-size:12px}th{text-align:left;color:var(--mut);font-weight:600;font-size:10px;text-transform:uppercase;letter-spacing:.06em;padding:9px 8px;border-bottom:1px solid var(--line)}td{padding:10px 8px;border-bottom:1px solid var(--line)}th.n,td.n{text-align:right;white-space:nowrap}tr:last-child td{border-bottom:0}.px{overflow-x:auto}.foot{font-size:11px;color:var(--mut);text-align:center;margin-top:18px}.err{background:#2c2113;border:1px solid var(--am);color:var(--am);border-radius:13px;padding:15px;font-size:13px;font-weight:600;text-align:center}'
+        + '</style></head><body><div class="wrap">'
+        + '<div class="top"><div><h1>Funil — Melodias e Riffs</h1><div class="sub">Prospecção → Resposta → Apresentação → Assistiu · ao vivo</div></div>'
+        + '<div class="ctl"><button class="btn2" id="qhoje">Hoje</button><button class="btn2" id="qontem">Ontem</button><select class="sel" id="dias"><option value="7">7 dias</option><option value="14" selected>14 dias</option><option value="30">30 dias</option></select><input type="date" class="sel dt" id="de"><span class="dsep">→</span><input type="date" class="sel dt" id="ate"><button class="btn" id="rec">Atualizar</button></div></div>'
+        + '<div id="body"></div>'
+        + '<div class="foot" id="foot">Carregando…</div>'
+        + '</div><script>'
+        + '(function(){'
+        + 'var K=new URLSearchParams(location.search).get("k")||"";var D=null;'
+        + 'function num(n){try{return Math.round(n||0).toLocaleString("pt-BR")}catch(e){return String(Math.round(n||0))}}'
+        + 'function pct(a,b){if(!b)return "0%";return Math.round(a/b*100)+"%";}'
+        + 'function esc(s){return String(s==null?"":s).replace(/[&<>]/g,function(c){return c==="&"?"&amp;":c==="<"?"&lt;":"&gt;"})}'
+        + 'function kpi(l,v,s){return "<div class=kpi><div class=l>"+esc(l)+"</div><div class=v>"+v+"</div>"+(s?"<div class=s>"+s+"</div>":"")+"</div>";}'
+        + 'function render(){var body=document.getElementById("body");'
+        + 'if(!D||!D.ok){body.innerHTML="<div class=err>Nao consegui carregar os dados agora."+(D&&D.erro?" ("+esc(D.erro)+")":"")+"</div>";return;}'
+        + 'var t=D.totais;var html="";'
+        + 'html+="<div class=grid>";'
+        + 'html+=kpi("Prospectados",num(t.prosp),num(t.wa)+" WhatsApp · "+num(t.ig)+" Instagram");'
+        + 'html+=kpi("Responderam (WA)",num(t.wa_respondido),"acumulado");'
+        + 'html+=kpi("Apresentacoes enviadas",num(t.apres_env),num(t.apres_ag)+" agendadas");'
+        + 'html+=kpi("Assistiram (85%+)",num(t.assistiu),pct(t.assistiu,t.apres_env)+" de quem recebeu");'
+        + 'html+="</div>";'
+        + 'var mx=Math.max(t.prosp,t.apres_env,t.assistiu,1);function w(n){return Math.max(2,Math.round(n/mx*100))+"%";}'
+        + 'html+="<div class=panel><h2>Funil do periodo</h2><div class=fn>";'
+        + 'html+="<div class=fr><div class=lab>Prospectados</div><div class=bar style=\\"width:"+w(t.prosp)+"\\"></div><div class=val>"+num(t.prosp)+"</div></div>";'
+        + 'html+="<div class=fr><div class=lab>Apresentacoes</div><div class=bar style=\\"width:"+w(t.apres_env)+"\\"></div><div class=val>"+num(t.apres_env)+"</div></div>";'
+        + 'html+="<div class=fr><div class=lab>Assistiram</div><div class=bar style=\\"width:"+w(t.assistiu)+"\\"></div><div class=val>"+num(t.assistiu)+"</div></div>";'
+        + 'html+="</div></div>";'
+        + 'html+="<div class=panel px><h2>Por dia</h2><table><thead><tr><th>Dia</th><th class=n>WhatsApp</th><th class=n>Instagram</th><th class=n>Apres. env.</th><th class=n>Assistiram</th></tr></thead><tbody>";'
+        + 'var ds=D.dias||[];if(!ds.length){html+="<tr><td colspan=5 style=\\"color:var(--mut)\\">Sem dados no periodo.</td></tr>";}'
+        + 'for(var i=ds.length-1;i>=0;i--){var r=ds[i];html+="<tr><td>"+esc(r.dia)+"</td><td class=n>"+num(r.wa)+"</td><td class=n>"+num(r.ig)+"</td><td class=n>"+num(r.apres_env)+"</td><td class=n>"+num(r.assistiu)+"</td></tr>";}'
+        + 'html+="</tbody></table></div>";'
+        + 'var pi=D.porInstrumento||[];if(pi.length){html+="<div class=panel px><h2>Por instrumento</h2><table><thead><tr><th>Instrumento</th><th class=n>Apres. enviadas</th><th class=n>Assistiram</th><th class=n>Taxa</th></tr></thead><tbody>";for(var j=0;j<pi.length;j++){var p=pi[j];html+="<tr><td style=\\"text-transform:capitalize\\">"+esc(p.projeto)+"</td><td class=n>"+num(p.apres_env)+"</td><td class=n>"+num(p.assistiu)+"</td><td class=n>"+pct(p.assistiu,p.apres_env)+"</td></tr>";}html+="</tbody></table></div>";}'
+        + 'body.innerHTML=html;}'
+        + 'function carregar(){var dias=document.getElementById("dias").value;var _de=document.getElementById("de").value;var _ate=document.getElementById("ate").value;var q="/painel/funil/dados?k="+encodeURIComponent(K);if(_de&&_ate){q+="&de="+_de+"&ate="+_ate;}else if(_de){q+="&de="+_de+"&ate="+_de;}else if(_ate){q+="&de="+_ate+"&ate="+_ate;}else{q+="&dias="+dias;}var foot=document.getElementById("foot");foot.textContent="Atualizando…";fetch(q).then(function(r){return r.json();}).then(function(j){D=j;render();if(j&&j.ok){var h=new Date();foot.textContent="Atualizado "+h.getHours()+":"+("0"+h.getMinutes()).slice(-2)+" · "+j.de+" a "+j.ate+" · atualiza sozinho a cada 60s";}else{foot.textContent="";}}).catch(function(){D={ok:false,erro:"rede"};render();foot.textContent="";});}'
+        + 'function _ymd(d){return d.getFullYear()+"-"+("0"+(d.getMonth()+1)).slice(-2)+"-"+("0"+d.getDate()).slice(-2);}'
+        + 'function _setR(a,b){document.getElementById("de").value=a;document.getElementById("ate").value=b;carregar();}'
+        + 'document.getElementById("rec").onclick=carregar;'
+        + 'document.getElementById("dias").onchange=function(){document.getElementById("de").value="";document.getElementById("ate").value="";carregar();};'
+        + 'document.getElementById("de").onchange=carregar;document.getElementById("ate").onchange=carregar;'
+        + 'document.getElementById("qhoje").onclick=function(){var h=new Date();_setR(_ymd(h),_ymd(h));};'
+        + 'document.getElementById("qontem").onclick=function(){var o=new Date(Date.now()-86400000);_setR(_ymd(o),_ymd(o));};'
+        + 'carregar();setInterval(carregar,60000);'
+        + '})();'
+        + '</script></body></html>';
+    };
+    console.log('[painel-funil] bloco carregado; token=', _funilTok() ? 'ok' : '-', 'vslApres=', _apresVslIds.length);
+  } catch (e: any) { console.log('[painel-funil] erro no bloco (seguindo):', e && e.message ? e.message : e); }
+})();
+// ===================== [+painel-funil] fim =====================
 
 // ============================================================================
 // [jornada-regua 27/10] RÉGUA DO WEBINÁRIO "Jornada Tecladista – Chamado para Servir"
