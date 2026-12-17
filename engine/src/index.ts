@@ -11245,13 +11245,20 @@ console.log('[etapa28] publicador na nuvem carregado (INERTE ate publicador_ativ
       criado_em TEXT
     );
   `);
-  interface TrackCfg { projeto:string; meta_pixel_id:string|null; meta_token:string; ga4_mid:string|null; ga4_secret:string; test_code:string|null; dominio:string|null; ativo:number }
+  // [+track-multipixel 17/12 Ezequias] ADD-ONLY: coluna p/ pixels Meta EXTRAS por projeto
+  // (JSON = array de {pixel_id, token_enc}). A MESMA pagina/compra alimenta TODOS os pixels da lista.
+  // E multi-pixel INTENCIONAL (rodar o mesmo produto em varias contas de anuncio). Idempotente.
+  try { db.exec("ALTER TABLE track_config ADD COLUMN meta_pixels_extra TEXT DEFAULT ''"); } catch { /* coluna ja existe */ }
+  interface TrackCfg { projeto:string; meta_pixel_id:string|null; meta_token:string; ga4_mid:string|null; ga4_secret:string; test_code:string|null; dominio:string|null; ativo:number; meta_pixels_extra:{pixel_id:string;token:string}[] }
   const trackLer = (projeto:string): TrackCfg | null => {
     const r:any = db.prepare('SELECT * FROM track_config WHERE projeto = ?').get(projeto);
     if (!r) return null;
     let mt=''; try{ mt = r.meta_token_enc ? decifra(r.meta_token_enc) : ''; }catch{}
     let gs=''; try{ gs = r.ga4_secret_enc ? decifra(r.ga4_secret_enc) : ''; }catch{}
-    return { projeto:r.projeto, meta_pixel_id:r.meta_pixel_id, meta_token:mt, ga4_mid:r.ga4_mid, ga4_secret:gs, test_code:r.test_code, dominio:r.dominio, ativo: r.ativo==null?1:r.ativo };
+    // [+track-multipixel 17/12] pixels Meta EXTRAS: decifra o token de cada um 1x aqui (nunca sai em log/GET).
+    const _mpx:{pixel_id:string;token:string}[] = [];
+    try { const _arr = JSON.parse(String(r.meta_pixels_extra || '') || '[]'); if (Array.isArray(_arr)) { for (const _it of _arr) { const _pid = String((_it && _it.pixel_id) || '').trim(); if (!_pid) continue; let _tk=''; try { _tk = (_it && _it.token_enc) ? decifra(_it.token_enc) : ''; } catch { /* */ } _mpx.push({ pixel_id:_pid, token:_tk }); } } } catch { /* lista extra best-effort */ }
+    return { projeto:r.projeto, meta_pixel_id:r.meta_pixel_id, meta_token:mt, ga4_mid:r.ga4_mid, ga4_secret:gs, test_code:r.test_code, dominio:r.dominio, ativo: r.ativo==null?1:r.ativo, meta_pixels_extra:_mpx };
   };
   const ga4MapEvento = (n:string):string => (({ Purchase:'purchase', Lead:'generate_lead', InitiateCheckout:'begin_checkout', ViewContent:'view_item', AddToCart:'add_to_cart', CompleteRegistration:'sign_up' } as any)[n]) || String(n||'').toLowerCase();
   const ga4HashFone = (v?:string|null):string|undefined => { if(!v) return undefined; const so=String(v).replace(/\D/g,''); if(!so) return undefined; const comDdi = so.length<=11 ? ('55'+so) : so; return createHash('sha256').update('+'+comDdi).digest('hex'); };
@@ -11295,6 +11302,23 @@ console.log('[etapa28] publicador na nuvem carregado (INERTE ate publicador_ativ
         capiLog({ status:r.ok?'ok':'erro', fonte, evento:eventName, pixel_id:cfg.meta_pixel_id, valor_centavos:dd.valorCentavos, pagina:dd.pagina, produto:dd.produto, resposta:r.resposta, erro:r.ok?null:r.resposta });
       } catch(err:any){ meta={ ok:false, status:0, erro:String(err?.message||err) }; try{ capiLog({status:'erro',fonte,evento:eventName,pixel_id:cfg.meta_pixel_id,erro:String(err?.message||err)}); }catch{} }
     }
+    // [+track-multipixel 17/12] espelha o MESMO evento (MESMO event_id = dedup) nos pixels Meta EXTRAS do projeto.
+    // try/catch POR pixel: falha de um nao derruba os outros. GA4 segue 1x so (abaixo). ADD-ONLY.
+    const _metaExtras:any[] = [];
+    if (Array.isArray(cfg.meta_pixels_extra) && cfg.meta_pixels_extra.length) {
+      for (const _xp of cfg.meta_pixels_extra) {
+        if (!_xp || !_xp.pixel_id || _xp.pixel_id === cfg.meta_pixel_id) continue; // ignora vazio e nao duplica o primario
+        const _tokX = _xp.token || capiTokenCentral();
+        if (!_tokX) { _metaExtras.push({ pixel_id:_xp.pixel_id, ok:false, status:0, erro:'sem token' }); continue; }
+        try {
+          const _pxE:CapiPixel = { id:cfg.projeto, produto:cfg.projeto, pixel_id:_xp.pixel_id, token:_tokX, test_event_code: cfg.test_code || null, conta:null };
+          const _rE = await capiEnviar(_pxE, eventName, dd);
+          _metaExtras.push({ pixel_id:_xp.pixel_id, ok:_rE.ok, status:_rE.ok?200:0, resposta:_rE.resposta, erro:_rE.ok?null:_rE.resposta });
+          capiLog({ status:_rE.ok?'ok':'erro', fonte, evento:eventName, pixel_id:_xp.pixel_id, valor_centavos:dd.valorCentavos, pagina:dd.pagina, produto:dd.produto, resposta:_rE.resposta, erro:_rE.ok?null:_rE.resposta });
+        } catch(err:any){ _metaExtras.push({ pixel_id:_xp.pixel_id, ok:false, status:0, erro:String(err?.message||err) }); try{ capiLog({status:'erro',fonte,evento:eventName,pixel_id:_xp.pixel_id,erro:String(err?.message||err)}); }catch{} }
+      }
+    }
+    if (_metaExtras.length) { try { (meta as any).extras = _metaExtras; } catch { /* */ } }
     if (cfg.ga4_mid && cfg.ga4_secret) {
       try {
         const r = await ga4Enviar(cfg.ga4_mid, cfg.ga4_secret, eventName, dd);
@@ -11524,8 +11548,11 @@ console.log('[etapa28] publicador na nuvem carregado (INERTE ate publicador_ativ
   // ---------- ROTAS /track/* (#5 rastreio: Meta CAPI + Google GA4) ----------
   app.get('/track/config', (req:any, res:any) => {
     const projeto = String(req.query.projeto || 'teclado');
-    const r:any = db.prepare('SELECT projeto, meta_pixel_id, ga4_mid, test_code, dominio, ativo, (meta_token_enc IS NOT NULL) AS temMetaToken, (ga4_secret_enc IS NOT NULL) AS temGa4Secret FROM track_config WHERE projeto = ?').get(projeto);
-    const config = r ? { meta_pixel_id:r.meta_pixel_id||'', ga4_mid:r.ga4_mid||'', test_code:r.test_code||'', dominio:r.dominio||'', ativo: r.ativo==null?1:r.ativo, temMetaToken: !!r.temMetaToken, temGa4Secret: !!r.temGa4Secret } : { meta_pixel_id:'', ga4_mid:'', test_code:'', dominio:'', ativo:1, temMetaToken:false, temGa4Secret:false };
+    const r:any = db.prepare('SELECT projeto, meta_pixel_id, ga4_mid, test_code, dominio, ativo, meta_pixels_extra, (meta_token_enc IS NOT NULL) AS temMetaToken, (ga4_secret_enc IS NOT NULL) AS temGa4Secret FROM track_config WHERE projeto = ?').get(projeto);
+    // [+track-multipixel 17/12] pixels extras devolvidos SO como {pixel_id, temToken} — nunca o token cru.
+    let _mpxPub:{pixel_id:string;temToken:boolean}[] = [];
+    try { const _arr = JSON.parse(String((r && r.meta_pixels_extra) || '') || '[]'); if (Array.isArray(_arr)) _mpxPub = _arr.filter((x:any)=>x && x.pixel_id).map((x:any)=>({ pixel_id:String(x.pixel_id), temToken: !!(x && x.token_enc) })); } catch { /* */ }
+    const config = r ? { meta_pixel_id:r.meta_pixel_id||'', ga4_mid:r.ga4_mid||'', test_code:r.test_code||'', dominio:r.dominio||'', ativo: r.ativo==null?1:r.ativo, temMetaToken: !!r.temMetaToken, temGa4Secret: !!r.temGa4Secret, meta_pixels_extra:_mpxPub } : { meta_pixel_id:'', ga4_mid:'', test_code:'', dominio:'', ativo:1, temMetaToken:false, temGa4Secret:false, meta_pixels_extra:[] };
     res.json({ ok:true, config });
   });
   app.post('/track/config', (req:any, res:any) => {
@@ -11538,6 +11565,19 @@ console.log('[etapa28] publicador na nuvem carregado (INERTE ate publicador_ativ
       projeto, mpid: (b.meta_pixel_id||'').trim()||null, mtok: encMeta, gmid: (b.ga4_mid||'').trim()||null, gsec: encGa4,
       tc: (b.test_code||'').trim()||null, dom: (b.dominio||'').trim()||null, ativo: (b.ativo===0?0:1), cri: agora()
     });
+    // [+track-multipixel 17/12] pixels Meta EXTRAS: aceita array [{pixel_id, token}]. Cifra cada token e guarda
+    // JSON [{pixel_id, token_enc}] na coluna nova. So mexe se o campo vier (nao apaga o que ja existe se omitido).
+    try {
+      if (Array.isArray(b.meta_pixels_extra)) {
+        const _lista:any[] = [];
+        for (const _it of b.meta_pixels_extra) {
+          const _pid = String((_it && _it.pixel_id) || '').trim(); if (!_pid) continue;
+          const _tk = String((_it && _it.token) || '').trim();
+          _lista.push({ pixel_id:_pid, token_enc: _tk ? cifra(_tk) : '' });
+        }
+        db.prepare('UPDATE track_config SET meta_pixels_extra=? WHERE projeto=?').run(JSON.stringify(_lista), projeto);
+      }
+    } catch { /* multipixel best-effort */ }
     res.json({ ok:true });
   });
   app.post('/track/testar', async (req:any, res:any) => {
@@ -11580,6 +11620,7 @@ console.log('[etapa28] publicador na nuvem carregado (INERTE ate publicador_ativ
       + 'function uuid(){return "xxxxxxxxxxxx4xxxyxxxxxxxxxxxxxxx".replace(/[xy]/g,function(c){var r=Math.random()*16|0,v=c==="x"?r:(r&0x3|0x8);return v.toString(16);});}\n'
       + 'var MR_PROJ=' + JSON.stringify(projeto) + ',MR_BASE=' + JSON.stringify(base) + ';\n'
       + (metaPixel ? ('!function(f,b,e,v,n,t,s){if(f.fbq)return;n=f.fbq=function(){n.callMethod?n.callMethod.apply(n,arguments):n.queue.push(arguments)};if(!f._fbq)f._fbq=n;n.push=n;n.loaded=!0;n.version="2.0";n.queue=[];t=b.createElement(e);t.async=!0;t.src=v;s=b.getElementsByTagName(e)[0];s.parentNode.insertBefore(t,s)}(window,document,"script","https://connect.facebook.net/en_US/fbevents.js");fbq("init",' + JSON.stringify(metaPixel) + ');\n') : '')
+      + ((metaPixel && cfg.meta_pixels_extra && cfg.meta_pixels_extra.length) ? ('(function(){try{var _xpx=' + JSON.stringify(cfg.meta_pixels_extra.map((x)=>String(x.pixel_id)).filter(Boolean)) + ';for(var _q=0;_q<_xpx.length;_q++){if(_xpx[_q]&&_xpx[_q]!==' + JSON.stringify(metaPixel) + ')fbq("init",_xpx[_q]);}}catch(e){}})();\n') : '') /* [+track-multipixel 17/12] fbq init dos pixels EXTRAS (PageView/IC/VC vao pra todos) */
       + (ga4Mid ? ('var _gs=document.createElement("script");_gs.async=1;_gs.src="https://www.googletagmanager.com/gtag/js?id="+' + JSON.stringify(ga4Mid) + ';document.head.appendChild(_gs);window.dataLayer=window.dataLayer||[];window.gtag=function(){dataLayer.push(arguments)};gtag("js",new Date());gtag("config",' + JSON.stringify(ga4Mid) + ');\n') : '')
       + 'window.mrTrack=function(evt,params){params=params||{};var eid=uuid();\n'
       + 'try{if(window.fbq)fbq("track",evt,params,{eventID:eid});}catch(e){}\n'
