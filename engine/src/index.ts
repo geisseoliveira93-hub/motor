@@ -16442,12 +16442,17 @@ app.post('/webhook/hotmart', async (req: any, res: any) => {
           if (!(_ptValorH > 0)) { const _pcH: any = (d && d.purchase && d.purchase.price) || {}; if (String(_pcH.currency_value || '').toUpperCase() === 'BRL' && Number(_pcH.value) > 0) _ptValorH = Number(_pcH.value); }
         } catch { /* [+hotmart-valor-brl] best-effort */ }
         if (_ptUrlH && _ptValorH > 0) {
+          // [+bajista-en-painel 17/12 Ezequias] A venda do Baixista Pro INGLES (oferta ycva0msd) sai como PRODUTO
+          // PROPRIO no painel ("Baixista Pro Ingles"), separada do espanhol. Mesmo produto Hotmart (8954222), mas
+          // id de produto distinto (<pid>-en) p/ o painel nao juntar os dois. Demais ofertas (ES/LATAM/MX) seguem no base. ADD-ONLY.
+          const _pidPainelH = _ehBajistaEn ? (String(_pid || '8954222') + '-en') : String(_pid || '');
+          const _nomePainelH = _ehBajistaEn ? 'Baixista Pro Ingles' : String(produtoNome || '');
           const _ptBodyH = {
             external_id: String(pedido || ''),
             status: 'approved',
             amount: _ptValorH,
-            product_external_id: String(_pid || ''),
-            product_name: String(produtoNome || ''),
+            product_external_id: _pidPainelH,
+            product_name: _nomePainelH,
             product_price: _ptValorH,
             customer_email: String(email || ''),
             customer_name: nome || null,
