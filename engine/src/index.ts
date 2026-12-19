@@ -4484,12 +4484,26 @@ function _registrarVendaRealLastlink(b: any, p: any): void {
   try {
     if (classificaPagamento('lastlink', p.status) !== 'aprovado') return;
     const ident = String(p.email || p.telefone || '').toLowerCase(); if (!ident) return;
+    const dia = _dataBrasilia();
+    const bucket = _recProdutoBucket(p.produtoNome || ''); // instrumento do pedido (produto principal) — vale p/ todos os itens, inclusive bumps
+    // [+vendas-por-item 19/12 Ezequias] cada item/bump = SUA linha (igual ao Hotmart). Chave por PaymentId dedup os 2 eventos da LastLink.
+    const dLL: any = b?.Data || b?.data || b;
+    const payId = String((dLL && dLL.Purchase && (dLL.Purchase.PaymentId || dLL.Purchase.paymentId)) || '').trim();
+    const itensLL = (() => { try { return _itensPagamento('lastlink', b); } catch { return []; } })();
+    if (payId && itensLL.length) {
+      let _g = 0;
+      for (let i = 0; i < itensLL.length; i++) {
+        const it = itensLL[i]; const v = _precoItemBaixo(it.produtoNome); if (!(v > 0)) continue;
+        _vendaRealUpsertLastlink('lastlink|' + payId + '|' + (it.produtoId || it.produtoNome || String(i)), bucket, it.produtoNome || '', v, dia);
+        _g++;
+      }
+      if (_g > 0) return;
+    }
+    // fallback (sem PaymentId ou sem item reconhecido): 1 linha somada por pessoa+dia (comportamento antigo)
     let total = 0;
-    try { for (const it of _itensPagamento('lastlink', b)) total += _precoItemBaixo(it.produtoNome); } catch { /* */ }
+    try { for (const it of itensLL) total += _precoItemBaixo(it.produtoNome); } catch { /* */ }
     if (total <= 0) total = _precoItemBaixo(p.produtoNome || '');
     if (total <= 0) return;
-    const bucket = _recProdutoBucket(p.produtoNome || '');
-    const dia = _dataBrasilia();
     _vendaRealUpsertLastlink('lastlink|' + dia + '|' + ident, bucket, p.produtoNome || '', total, dia);
   } catch { /* best-effort */ }
 }
@@ -4516,6 +4530,8 @@ function _vendasReaisBackfill(): void {
     try { if (pubFlag('vendas_reais_rebuild_v3_hotmart_brl','0') !== '1') { try { db.exec('CREATE TABLE IF NOT EXISTS vendas_reais_bkp_19dez AS SELECT * FROM vendas_reais'); } catch { /* backup ja existe */ } db.exec('DELETE FROM vendas_reais'); setPubFlag('vendas_reais_rebuild_v3_hotmart_brl','1'); } } catch { /* */ }
     // [+vendas-por-item 19/12 Ezequias] 3a reconstrucao: Hotmart passa a ter 1 linha POR PEDIDO (cada item/bump separado). Backup antes.
     try { if (pubFlag('vendas_reais_rebuild_v4_por_item','0') !== '1') { try { db.exec('CREATE TABLE IF NOT EXISTS vendas_reais_bkp_19dez_item AS SELECT * FROM vendas_reais'); } catch { /* backup ja existe */ } db.exec('DELETE FROM vendas_reais'); setPubFlag('vendas_reais_rebuild_v4_por_item','1'); } } catch { /* */ }
+    // [+vendas-por-item 19/12 Ezequias] 4a reconstrucao: LastLink TAMBEM 1 linha por item/bump (chave por PaymentId). Backup antes.
+    try { if (pubFlag('vendas_reais_rebuild_v5_lastlink_item','0') !== '1') { try { db.exec('CREATE TABLE IF NOT EXISTS vendas_reais_bkp_19dez_ll AS SELECT * FROM vendas_reais'); } catch { /* backup ja existe */ } db.exec('DELETE FROM vendas_reais'); setPubFlag('vendas_reais_rebuild_v5_lastlink_item','1'); } } catch { /* */ }
     const n = (db.prepare(`SELECT COUNT(*) n FROM vendas_reais`).get() as any)?.n || 0;
     if (n > 0) return;
     const camFb = Number(pubFlag('cambio_usd_brl_fallback', '5.30')) || 5.30;
@@ -4528,10 +4544,19 @@ function _vendasReaisBackfill(): void {
         const p = normalizaPagamento('lastlink', b);
         if (classificaPagamento('lastlink', p.status) !== 'aprovado') continue;
         const ident = String(p.email || p.telefone || '').toLowerCase(); if (!ident) continue;
-        let total = 0; try { for (const it of _itensPagamento('lastlink', b)) total += _precoItemBaixo(it.produtoNome); } catch { /* */ }
+        const bucket = _recProdutoBucket(p.produtoNome || '');
+        // [+vendas-por-item 19/12] LastLink por item/bump (chave por PaymentId dedup os 2 eventos); fallback: 1 linha somada por pessoa+dia
+        const dLLb: any = b?.Data || b?.data || b;
+        const payIdB = String((dLLb && dLLb.Purchase && (dLLb.Purchase.PaymentId || dLLb.Purchase.paymentId)) || '').trim();
+        const itensB = (() => { try { return _itensPagamento('lastlink', b); } catch { return []; } })();
+        if (payIdB && itensB.length) {
+          let _gB = 0;
+          for (let i = 0; i < itensB.length; i++) { const it = itensB[i]; const v = _precoItemBaixo(it.produtoNome); if (!(v > 0)) continue; _vendaRealUpsertLastlink('lastlink|' + payIdB + '|' + (it.produtoId || it.produtoNome || String(i)), bucket, it.produtoNome || '', v, dia); _gB++; }
+          if (_gB > 0) continue;
+        }
+        let total = 0; try { for (const it of itensB) total += _precoItemBaixo(it.produtoNome); } catch { /* */ }
         if (total <= 0) total = _precoItemBaixo(p.produtoNome || '');
         if (total <= 0) continue;
-        const bucket = _recProdutoBucket(p.produtoNome || '');
         _vendaRealUpsertLastlink('lastlink|' + dia + '|' + ident, bucket, p.produtoNome || '', total, dia);
       } else {
         const d: any = b.data || b;
@@ -18990,7 +19015,7 @@ console.log('[+obs-audiencia] rota /obs/audiencia carregada (audiencia ao vivo Y
         // [+vendas-por-item 19/12 Ezequias] agrupa por provider+bucket+produto p/ contar CADA item/bump. Hotmart usa o bucket da linha (ES/Ingles, ja correto); LastLink segue pelo nome (_pnlProduto).
         const _vrrows = db.prepare(`SELECT provider, bucket, produto, COUNT(*) n, COALESCE(SUM(valor),0) v FROM vendas_reais WHERE criado_local >= ? AND criado_local <= ? GROUP BY provider, bucket, produto`).all(deFinal, ateFinal) as any[];
         for (const r of _vrrows) {
-          const bb = (String(r.provider) === 'hotmart' && r.bucket) ? String(r.bucket) : _pnlProduto(r.produto || '');
+          const bb = r.bucket ? String(r.bucket) : _pnlProduto(r.produto || ''); // [+vendas-por-item 19/12] usa o bucket da linha (Hotmart e LastLink) p/ bump ficar no instrumento certo
           const o = _txByProd[bb] || (_txByProd[bb] = { total: 0, fat: 0 });
           o.total += Number(r.n || 0); o.fat += Number(r.v || 0);
           if (!porProd[bb]) porProd[bb] = { produto: bb, gasto: 0, vendas: 0, fat: 0, leads: 0, cliques: 0, impressoes: 0, ic: 0 };
@@ -19055,7 +19080,7 @@ console.log('[+obs-audiencia] rota /obs/audiencia carregada (audiencia ao vivo Y
         // [+vendas-por-item 19/12] subprodutos: Hotmart agrupa pelo bucket (instrumento) e mostra cada item/bump como sub-rotulo
         const _vrsub = db.prepare(`SELECT provider, bucket, produto, COUNT(*) n, COALESCE(SUM(valor),0) v FROM vendas_reais WHERE criado_local >= ? AND criado_local <= ? GROUP BY provider, bucket, produto`).all(deFinal, ateFinal) as any[];
         for (const r of _vrsub) {
-          const inst = (String(r.provider) === 'hotmart' && r.bucket) ? String(r.bucket) : _pnlProduto(r.produto || ''); const lab = _pnlLabelProduto(r.produto || '');
+          const inst = r.bucket ? String(r.bucket) : _pnlProduto(r.produto || ''); const lab = _pnlLabelProduto(r.produto || ''); // [+vendas-por-item 19/12] bucket p/ Hotmart e LastLink
           const k = _subKey(inst, lab);
           const o = _subMap[k] || (_subMap[k] = { instrumento: inst, produto: lab, vendas: 0, fat: 0, gasto: 0, cliques: 0, impressoes: 0, leads: 0, ic: 0 });
           o.vendas += Number(r.n || 0); o.fat += Number(r.v || 0);
