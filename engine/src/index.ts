@@ -4506,7 +4506,7 @@ async function _registrarVendaRealHotmartES(pedido: string, email: string, telef
     db.prepare(`INSERT INTO vendas_reais(ordem_chave,provider,bucket,produto,valor,moeda,criado_local,criado_em,atualizado_em)
       VALUES(?,?,?,?,?,?,?,?,?)
       ON CONFLICT(ordem_chave) DO UPDATE SET valor=excluded.valor, produto=excluded.produto, atualizado_em=excluded.atualizado_em`)
-      .run('hotmart|' + _bk + '|' + dia + '|' + ident, 'hotmart', _bk, _prodCol, valor, 'BRL', dia, agora(), agora());
+      .run('hotmart|' + pedido, 'hotmart', _bk, _prodCol, valor, 'BRL', dia, agora(), agora()); // [+vendas-por-item 19/12] chave por PEDIDO (cada item/bump C1/C2 = linha propria, idempotente) — antes era pessoa+dia e juntava os bumps
   } catch { /* best-effort */ }
 }
 function _vendasReaisBackfill(): void {
@@ -4514,6 +4514,8 @@ function _vendasReaisBackfill(): void {
     try { if (pubFlag('vendas_reais_rebuild_v2','0') !== '1') { db.exec('DELETE FROM vendas_reais'); setPubFlag('vendas_reais_rebuild_v2','1'); } } catch { /* [+vendas-reais-fix 01/12] reconstrucao unica */ }
     // [+hotmart-moeda-brl 19/12 Ezequias] 2a reconstrucao: recalcula TODAS as vendas Hotmart pelo valor REAL em R$ (payload) + separa ingles. Backup antes (reversivel).
     try { if (pubFlag('vendas_reais_rebuild_v3_hotmart_brl','0') !== '1') { try { db.exec('CREATE TABLE IF NOT EXISTS vendas_reais_bkp_19dez AS SELECT * FROM vendas_reais'); } catch { /* backup ja existe */ } db.exec('DELETE FROM vendas_reais'); setPubFlag('vendas_reais_rebuild_v3_hotmart_brl','1'); } } catch { /* */ }
+    // [+vendas-por-item 19/12 Ezequias] 3a reconstrucao: Hotmart passa a ter 1 linha POR PEDIDO (cada item/bump separado). Backup antes.
+    try { if (pubFlag('vendas_reais_rebuild_v4_por_item','0') !== '1') { try { db.exec('CREATE TABLE IF NOT EXISTS vendas_reais_bkp_19dez_item AS SELECT * FROM vendas_reais'); } catch { /* backup ja existe */ } db.exec('DELETE FROM vendas_reais'); setPubFlag('vendas_reais_rebuild_v4_por_item','1'); } } catch { /* */ }
     const n = (db.prepare(`SELECT COUNT(*) n FROM vendas_reais`).get() as any)?.n || 0;
     if (n > 0) return;
     const camFb = Number(pubFlag('cambio_usd_brl_fallback', '5.30')) || 5.30;
@@ -4547,10 +4549,12 @@ function _vendasReaisBackfill(): void {
         const _enBf = String((d.purchase && d.purchase.offer && (d.purchase.offer.code || d.purchase.offer.key)) || '').trim() === 'ycva0msd';
         const _bkBf = _enBf ? 'Baixista Pró Inglês' : 'Baixista Pró Espanhol';
         const _prodBf = _enBf ? 'Bajista Pro Ingles' : prodN;
+        const _pedBf = String((d.purchase && d.purchase.transaction) || b.id || '').trim(); // [+vendas-por-item 19/12] id do pedido = chave por item/bump
+        const _chaveBf = _pedBf ? ('hotmart|' + _pedBf) : ('hotmart|' + _bkBf + '|' + dia + '|' + ident);
         db.prepare(`INSERT INTO vendas_reais(ordem_chave,provider,bucket,produto,valor,moeda,criado_local,criado_em,atualizado_em)
           VALUES(?,?,?,?,?,?,?,?,?)
           ON CONFLICT(ordem_chave) DO UPDATE SET valor=excluded.valor, produto=excluded.produto, atualizado_em=excluded.atualizado_em`)
-          .run('hotmart|' + _bkBf + '|' + dia + '|' + ident, 'hotmart', _bkBf, _prodBf, valor, 'BRL', dia, agora(), agora());
+          .run(_chaveBf, 'hotmart', _bkBf, _prodBf, valor, 'BRL', dia, agora(), agora());
       }
     }
     console.log('[vendas-reais] backfill concluido (' + rows.length + ' webhooks).');
@@ -18983,9 +18987,10 @@ console.log('[+obs-audiencia] rota /obs/audiencia carregada (audiencia ao vivo Y
       } catch { /* todas-vendas best-effort */ }
       // [+vendas-reais 01/12] LastLink + Hotmart ES entram pelo valor REAL (tabela vendas_reais), fora do transacoes acima
       try {
-        const _vrrows = db.prepare(`SELECT produto, COUNT(*) n, COALESCE(SUM(valor),0) v FROM vendas_reais WHERE criado_local >= ? AND criado_local <= ? GROUP BY produto`).all(deFinal, ateFinal) as any[];
+        // [+vendas-por-item 19/12 Ezequias] agrupa por provider+bucket+produto p/ contar CADA item/bump. Hotmart usa o bucket da linha (ES/Ingles, ja correto); LastLink segue pelo nome (_pnlProduto).
+        const _vrrows = db.prepare(`SELECT provider, bucket, produto, COUNT(*) n, COALESCE(SUM(valor),0) v FROM vendas_reais WHERE criado_local >= ? AND criado_local <= ? GROUP BY provider, bucket, produto`).all(deFinal, ateFinal) as any[];
         for (const r of _vrrows) {
-          const bb = _pnlProduto(r.produto || '');
+          const bb = (String(r.provider) === 'hotmart' && r.bucket) ? String(r.bucket) : _pnlProduto(r.produto || '');
           const o = _txByProd[bb] || (_txByProd[bb] = { total: 0, fat: 0 });
           o.total += Number(r.n || 0); o.fat += Number(r.v || 0);
           if (!porProd[bb]) porProd[bb] = { produto: bb, gasto: 0, vendas: 0, fat: 0, leads: 0, cliques: 0, impressoes: 0, ic: 0 };
@@ -19047,9 +19052,10 @@ console.log('[+obs-audiencia] rota /obs/audiencia carregada (audiencia ao vivo Y
       } catch { /* subprodutos best-effort */ }
       // [+vendas-reais 01/12] subprodutos LastLink + ES pelo valor REAL
       try {
-        const _vrsub = db.prepare(`SELECT produto, COUNT(*) n, COALESCE(SUM(valor),0) v FROM vendas_reais WHERE criado_local >= ? AND criado_local <= ? GROUP BY produto`).all(deFinal, ateFinal) as any[];
+        // [+vendas-por-item 19/12] subprodutos: Hotmart agrupa pelo bucket (instrumento) e mostra cada item/bump como sub-rotulo
+        const _vrsub = db.prepare(`SELECT provider, bucket, produto, COUNT(*) n, COALESCE(SUM(valor),0) v FROM vendas_reais WHERE criado_local >= ? AND criado_local <= ? GROUP BY provider, bucket, produto`).all(deFinal, ateFinal) as any[];
         for (const r of _vrsub) {
-          const inst = _pnlProduto(r.produto || ''); const lab = _pnlLabelProduto(r.produto || '');
+          const inst = (String(r.provider) === 'hotmart' && r.bucket) ? String(r.bucket) : _pnlProduto(r.produto || ''); const lab = _pnlLabelProduto(r.produto || '');
           const k = _subKey(inst, lab);
           const o = _subMap[k] || (_subMap[k] = { instrumento: inst, produto: lab, vendas: 0, fat: 0, gasto: 0, cliques: 0, impressoes: 0, leads: 0, ic: 0 });
           o.vendas += Number(r.n || 0); o.fat += Number(r.v || 0);
