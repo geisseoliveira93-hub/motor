@@ -2815,7 +2815,7 @@ app.post('/equipe/membro/remover', (req, res) => { db.prepare(`DELETE FROM equip
 app.get('/transacoes', (req, res) => {
   const projeto = String(req.query.projeto || '');
   const rows = db.prepare(`SELECT tr.*, c.nome contato_nome FROM transacoes tr LEFT JOIN contatos c ON c.id=tr.contato_id WHERE tr.projeto=? ORDER BY tr.criado_em DESC LIMIT 500`).all(projeto);
-  const m = db.prepare(`SELECT SUM(valor) total, COUNT(*) n FROM transacoes WHERE projeto=? AND status='pago'`).get(projeto) as any;
+  const m = db.prepare(`SELECT SUM(valor) total, COUNT(*) n FROM transacoes WHERE projeto=? AND status IN ('pago','liquidada')`).get(projeto) as any; // [+hotmart-moeda-brl 19/12] conta tambem 'liquidada' (Hotmart grava assim) — antes total_pago=0 pro bajista
   res.json({ ok: true, transacoes: rows, total_pago: (m && m.total) || 0, qtd_pago: (m && m.n) || 0 });
 });
 app.post('/transacao', (req, res) => {
@@ -4406,6 +4406,69 @@ async function _cambioUsdBrl(): Promise<number> {
   } catch { /* best-effort */ }
   return Number(pubFlag('cambio_usd_brl_fallback', '5.30')) || 5.30;
 }
+// [+hotmart-moeda-brl 19/12 Ezequias] A Hotmart cobra em MXN/USD; precisamos do valor REAL em REAIS que cai pro produtor.
+// Fonte PRINCIPAL = a propria conversao que a Hotmart manda no pedido (commissions[PRODUCER].currency_conversion.converted_value,
+// em BRL) = ja e o LIQUIDO (depois da taxa/IVA da Hotmart) no cambio real da transacao. Fallback: converte o bruto por cotacao
+// (config/ao vivo) e aplica fator liquido configuravel. GUARD de valor absurdo (ex.: 7498.31 por erro de parse). ADD-ONLY.
+async function _cambioMxnBrl(): Promise<number> {
+  try {
+    const hoje = _dataBrasilia();
+    const cache = pubFlag('cambio_mxn_brl_cache', '');
+    if (cache) { try { const c = JSON.parse(cache); if (c && c.d === hoje && Number(c.v) > 0) return Number(c.v); } catch { /* */ } }
+    const r = await fetch('https://economia.awesomeapi.com.br/last/MXN-BRL');
+    const j: any = await r.json();
+    const v = Number((j && j.MXNBRL && j.MXNBRL.bid) || 0);
+    if (v > 0) { try { setPubFlag('cambio_mxn_brl_cache', JSON.stringify({ d: hoje, v })); } catch { /* */ } return v; }
+  } catch { /* best-effort */ }
+  return Number(pubFlag('cambio_mxn_brl_fallback', '0.30')) || 0.30;
+}
+function _hotmartTetoBRL(): number { return Number(pubFlag('hotmart_valor_teto_brl', '1000')) || 1000; }
+function _hotmartClamp(v: number): number { const teto = _hotmartTetoBRL(); if (!(v > 0)) return 0; if (v > teto) { try { console.log('[hotmart-moeda] valor absurdo clampado:', v, '->', teto); } catch { /* */ } return teto; } return Math.round(v * 100) / 100; }
+function _hotmartTaxaCambio(moeda: string, rates: { usd: number; mxn: number }): number {
+  const m = String(moeda || '').toUpperCase();
+  if (m === 'BRL' || m === '') return 1;
+  if (m === 'USD') return rates.usd > 0 ? rates.usd : (Number(pubFlag('cambio_usd_brl_fallback', '5.30')) || 5.30);
+  if (m === 'MXN') return rates.mxn > 0 ? rates.mxn : (Number(pubFlag('cambio_mxn_brl_fallback', '0.30')) || 0.30);
+  const cfg = Number(pubFlag('cambio_' + m.toLowerCase() + '_brl', '0')) || 0;
+  return cfg > 0 ? cfg : (rates.usd > 0 ? rates.usd : 5.30); // ultimo recurso: trata como USD
+}
+// NUCLEO sincrono (recebe cotacoes ja buscadas -> backfill nao precisa de rede por linha):
+function _hotmartLiquidoBRLSync(d: any, rates: { usd: number; mxn: number }): number {
+  try {
+    const comm: any[] = Array.isArray(d && d.commissions) ? d.commissions : [];
+    const prod: any = comm.find((c: any) => String((c && c.source) || '').toUpperCase() === 'PRODUCER');
+    if (prod) {
+      const cc: any = prod.currency_conversion;
+      if (cc && String(cc.converted_to_currency || '').toUpperCase() === 'BRL' && Number(cc.converted_value) > 0) return _hotmartClamp(Number(cc.converted_value));
+      if (String(prod.currency_value || '').toUpperCase() === 'BRL' && Number(prod.value) > 0) return _hotmartClamp(Number(prod.value));
+      if (Number(prod.value) > 0 && prod.currency_value) return _hotmartClamp(Number(prod.value) * _hotmartTaxaCambio(String(prod.currency_value), rates));
+    }
+    // sem bloco PRODUCER: deriva do preco (bruto) e aplica fator liquido configuravel (~21,5% de taxa Hotmart)
+    const pc: any = (d && d.purchase && d.purchase.price) || {};
+    const val = Number((pc && pc.value) != null ? pc.value : 0) || 0;
+    const moeda = String(pc.currency_value || pc.currency_code || '').toUpperCase();
+    if (val > 0) {
+      const brutoBRL = (moeda === 'BRL' || moeda === '') ? val : val * _hotmartTaxaCambio(moeda, rates);
+      const fator = Number(pubFlag('hotmart_fator_liquido', '0.785')) || 0.785;
+      return _hotmartClamp(brutoBRL * fator);
+    }
+  } catch { /* */ }
+  return 0;
+}
+// WRAPPER async (webhook ao vivo): so busca cotacao se o payload NAO ja trouxer BRL.
+async function _hotmartLiquidoBRL(d: any): Promise<number> {
+  let usd = Number(pubFlag('cambio_usd_brl_fallback', '5.30')) || 5.30;
+  let mxn = Number(pubFlag('cambio_mxn_brl_fallback', '0.30')) || 0.30;
+  const temBRL = (() => { try {
+    const comm: any[] = Array.isArray(d && d.commissions) ? d.commissions : [];
+    const p: any = comm.find((c: any) => String((c && c.source) || '').toUpperCase() === 'PRODUCER');
+    if (p) { const cc = p.currency_conversion; if (cc && String(cc.converted_to_currency || '').toUpperCase() === 'BRL' && Number(cc.converted_value) > 0) return true; if (String(p.currency_value || '').toUpperCase() === 'BRL' && Number(p.value) > 0) return true; }
+    const pc: any = (d && d.purchase && d.purchase.price) || {}; if (String(pc.currency_value || pc.currency_code || '').toUpperCase() === 'BRL' && Number(pc.value) > 0) return true;
+    return false;
+  } catch { return false; } })();
+  if (!temBRL) { try { usd = await _cambioUsdBrl(); } catch { /* */ } try { mxn = await _cambioMxnBrl(); } catch { /* */ } }
+  return _hotmartLiquidoBRLSync(d, { usd, mxn });
+}
 function _vendaRealUpsertLastlink(ordem_chave: string, bucket: string, produto: string, valor: number, localDay: string): void {
   try {
     db.prepare(`INSERT INTO vendas_reais(ordem_chave,provider,bucket,produto,valor,moeda,criado_local,criado_em,atualizado_em)
@@ -4430,22 +4493,27 @@ function _registrarVendaRealLastlink(b: any, p: any): void {
     _vendaRealUpsertLastlink('lastlink|' + dia + '|' + ident, bucket, p.produtoNome || '', total, dia);
   } catch { /* best-effort */ }
 }
-async function _registrarVendaRealHotmartES(pedido: string, email: string, telefone: string, produto: string): Promise<void> {
+async function _registrarVendaRealHotmartES(pedido: string, email: string, telefone: string, produto: string, valorBRL?: number, ehEn?: boolean): Promise<void> {
   try {
     const ident = String(email || telefone || '').toLowerCase(); if (!ident) return;
-    const usd = Number(pubFlag('hotmart_es_usd_liquido', '6.83')) || 6.83;
-    const cam = await _cambioUsdBrl();
-    const valor = usd * cam;
+    // [+hotmart-moeda-brl 19/12 Ezequias] valor REAL em R$ vindo do payload (liquido do produtor). Fallback antigo (6.83 USD) SO se nao veio valor.
+    let valor = Number(valorBRL || 0);
+    if (!(valor > 0)) { const usd = Number(pubFlag('hotmart_es_usd_liquido', '6.83')) || 6.83; const cam = await _cambioUsdBrl(); valor = usd * cam; }
     const dia = _dataBrasilia();
+    // [+bajista-en-vr 19/12] ingles separado em TODO painel (bucket + produto proprios); ES mantem a mesma chave de antes.
+    const _bk = ehEn ? 'Baixista Pró Inglês' : 'Baixista Pró Espanhol';
+    const _prodCol = ehEn ? 'Bajista Pro Ingles' : (produto || 'Baixista Pró Espanhol'); // produto-col SEM "baix" p/ nao cair no bucket 'Baixo' do _pnlProduto (que testa /baix/ antes de bajista)
     db.prepare(`INSERT INTO vendas_reais(ordem_chave,provider,bucket,produto,valor,moeda,criado_local,criado_em,atualizado_em)
       VALUES(?,?,?,?,?,?,?,?,?)
       ON CONFLICT(ordem_chave) DO UPDATE SET valor=excluded.valor, produto=excluded.produto, atualizado_em=excluded.atualizado_em`)
-      .run('hotmart|Baixista Pró Espanhol|' + dia + '|' + ident, 'hotmart', 'Baixista Pró Espanhol', produto || 'Baixista Pró Espanhol', valor, 'BRL', dia, agora(), agora());
+      .run('hotmart|' + _bk + '|' + dia + '|' + ident, 'hotmart', _bk, _prodCol, valor, 'BRL', dia, agora(), agora());
   } catch { /* best-effort */ }
 }
 function _vendasReaisBackfill(): void {
   try {
     try { if (pubFlag('vendas_reais_rebuild_v2','0') !== '1') { db.exec('DELETE FROM vendas_reais'); setPubFlag('vendas_reais_rebuild_v2','1'); } } catch { /* [+vendas-reais-fix 01/12] reconstrucao unica */ }
+    // [+hotmart-moeda-brl 19/12 Ezequias] 2a reconstrucao: recalcula TODAS as vendas Hotmart pelo valor REAL em R$ (payload) + separa ingles. Backup antes (reversivel).
+    try { if (pubFlag('vendas_reais_rebuild_v3_hotmart_brl','0') !== '1') { try { db.exec('CREATE TABLE IF NOT EXISTS vendas_reais_bkp_19dez AS SELECT * FROM vendas_reais'); } catch { /* backup ja existe */ } db.exec('DELETE FROM vendas_reais'); setPubFlag('vendas_reais_rebuild_v3_hotmart_brl','1'); } } catch { /* */ }
     const n = (db.prepare(`SELECT COUNT(*) n FROM vendas_reais`).get() as any)?.n || 0;
     if (n > 0) return;
     const camFb = Number(pubFlag('cambio_usd_brl_fallback', '5.30')) || 5.30;
@@ -4473,11 +4541,16 @@ function _vendasReaisBackfill(): void {
         const email = String(buyer.email || '').trim().toLowerCase();
         const tel = String((buyer.phone && (buyer.phone.number || buyer.phone)) || buyer.phone_number || '').replace(/\D/g, '');
         const ident = String(email || tel || '').toLowerCase(); if (!ident) continue;
-        const valor = usdEs * camFb;
+        // [+hotmart-moeda-brl 19/12] valor REAL em R$ do payload (fallback 6.83 USD so se nao der). EN (oferta ycva0msd) = produto proprio.
+        const _rt = { usd: camFb, mxn: Number(pubFlag('cambio_mxn_brl_fallback', '0.30')) || 0.30 };
+        let valor = _hotmartLiquidoBRLSync(d, _rt); if (!(valor > 0)) valor = usdEs * camFb;
+        const _enBf = String((d.purchase && d.purchase.offer && (d.purchase.offer.code || d.purchase.offer.key)) || '').trim() === 'ycva0msd';
+        const _bkBf = _enBf ? 'Baixista Pró Inglês' : 'Baixista Pró Espanhol';
+        const _prodBf = _enBf ? 'Bajista Pro Ingles' : prodN;
         db.prepare(`INSERT INTO vendas_reais(ordem_chave,provider,bucket,produto,valor,moeda,criado_local,criado_em,atualizado_em)
           VALUES(?,?,?,?,?,?,?,?,?)
-          ON CONFLICT(ordem_chave) DO UPDATE SET valor=excluded.valor, atualizado_em=excluded.atualizado_em`)
-          .run('hotmart|Baixista Pró Espanhol|' + dia + '|' + ident, 'hotmart', 'Baixista Pró Espanhol', prodN, valor, 'BRL', dia, agora(), agora());
+          ON CONFLICT(ordem_chave) DO UPDATE SET valor=excluded.valor, produto=excluded.produto, atualizado_em=excluded.atualizado_em`)
+          .run('hotmart|' + _bkBf + '|' + dia + '|' + ident, 'hotmart', _bkBf, _prodBf, valor, 'BRL', dia, agora(), agora());
       }
     }
     console.log('[vendas-reais] backfill concluido (' + rows.length + ' webhooks).');
@@ -4512,6 +4585,27 @@ try {
     console.log('[dedilhados-vr] backfill concluido (' + _ddn + ' vendas de dedilhados gravadas).');
   }
 } catch (e: any) { console.log('[dedilhados-vr] backfill erro (seguindo):', e && e.message || e); }
+// [+hotmart-moeda-brl 19/12 Ezequias] Corrige as transacoes HOTMART ja gravadas (estavam no valor estrangeiro cru -> 147/7/171.55 e o bug 7498.31).
+// Recalcula pelo valor REAL em R$ do proprio payload (webhook_pagamento_log). Backup antes (transacoes_bkp_hotmart_19dez) -> reversivel. Idempotente (flag 1x).
+try {
+  try { db.exec(`CREATE TABLE IF NOT EXISTS pub_kv (chave TEXT PRIMARY KEY, valor TEXT, atualizado_em TEXT)`); } catch { /* ja existe */ }
+  if (pubFlag('hotmart_transacoes_brl_fix_v1', '0') !== '1') {
+    try { db.exec(`CREATE TABLE IF NOT EXISTS transacoes_bkp_hotmart_19dez AS SELECT * FROM transacoes WHERE provider='hotmart'`); } catch { /* backup ja existe */ }
+    const _rtT = { usd: Number(pubFlag('cambio_usd_brl_fallback', '5.30')) || 5.30, mxn: Number(pubFlag('cambio_mxn_brl_fallback', '0.30')) || 0.30 };
+    const _htrows = db.prepare(`SELECT pedido, raw_json FROM webhook_pagamento_log WHERE provider='hotmart'`).all() as any[];
+    let _htn = 0;
+    for (const _htr of _htrows) {
+      if (!_htr.pedido) continue;
+      let _htb: any = null; try { _htb = JSON.parse(_htr.raw_json); } catch { continue; }
+      const _htd: any = _htb.data || _htb;
+      const _htv = _hotmartLiquidoBRLSync(_htd, _rtT);
+      if (!(_htv > 0)) continue;
+      try { const _r = db.prepare(`UPDATE transacoes SET valor=? WHERE id=? AND provider='hotmart'`).run(_htv, String(_htr.pedido)); if (_r && _r.changes) _htn += _r.changes; } catch { /* */ }
+    }
+    try { setPubFlag('hotmart_transacoes_brl_fix_v1', '1'); } catch { /* */ }
+    console.log('[hotmart-moeda] transacoes corrigidas em BRL (' + _htn + ' linhas).');
+  }
+} catch (e: any) { console.log('[hotmart-moeda] fix transacoes erro (seguindo):', e && e.message || e); }
 // ============ fim [+vendas-reais] ============
 
 
@@ -16434,8 +16528,12 @@ app.post('/webhook/hotmart', async (req: any, res: any) => {
     const _ehBajistaEn = _ofertaCod === 'ycva0msd';
     const _projRastreioFinal = _ehBajistaEn ? 'bajistaus' : projRastreio;
     const _valorC = Math.round(Number((d.purchase && d.purchase.price && ((d.purchase.price as any).value ?? d.purchase.price)) || (d.purchase && d.purchase.full_price && d.purchase.full_price.value) || 0) * 100) || null;
+    // [+hotmart-moeda-brl 19/12 Ezequias] valor REAL em REAIS (liquido do produtor, convertido pela propria Hotmart) pra gravar
+    // venda/painel/CAPI em BRL — nunca mais o numero estrangeiro cru (MXN/USD) nem o ~R$36 chumbado. Usado em TODOS os dashboards.
+    let _valorBRL = 0; try { _valorBRL = await _hotmartLiquidoBRL(d); } catch { _valorBRL = 0; }
+    const _valorBRLc = _valorBRL > 0 ? Math.round(_valorBRL * 100) : _valorC;
     const _fbclidHot: string | null = (() => { try { let _f = _fbclidDoPayload(b) || ''; if (!_f) { const _sckH = String((d.purchase && (d.purchase.sckPaymentLink || (d.purchase as any).sck)) || '').trim(); if (/^mrfbc_/.test(_sckH)) _f = _sckH.replace(/^mrfbc_/, ''); } return _f || null; } catch { return null; } })(); // [+hotmart-fbc 26/11] fbclid do clique (sck=mrfbc_<fbclid> encaminhado pela pagina, ou payload)
-    const _capiPurchase = async (): Promise<void> => { try { if (capiPurchaseIsolado) await capiPurchaseIsolado(_projRastreioFinal, { email, telefone, valorCentavos: _valorC, produto: produtoNome, eventId: pedido, externalId: email || telefone || null, fbclid: _fbclidHot }); } catch { /* CAPI best-effort */ } };
+    const _capiPurchase = async (): Promise<void> => { try { if (capiPurchaseIsolado) await capiPurchaseIsolado(_projRastreioFinal, { email, telefone, valorCentavos: _valorBRLc, produto: produtoNome, eventId: pedido, externalId: email || telefone || null, fbclid: _fbclidHot }); } catch { /* CAPI best-effort */ } }; // [+hotmart-moeda-brl 19/12] CAPI/pixel em BRL (antes: _valorC estrangeiro cru)
     const _evCat = classificaPagamento('guru', statusRaw); // Hotmart: approved / refunded / chargeback / canceled / expired / abandoned
     try { _hotmartLog(aprovado ? 'aprovado' : _evCat, email, telefone, produtoNome, statusRaw); } catch { /* */ }
     if (!aprovado) {
@@ -16453,7 +16551,7 @@ app.post('/webhook/hotmart', async (req: any, res: any) => {
       // Mapa de la Palabra: ebook, NAO e curso -> confirmacao WhatsApp ES via 1030 (dedup por pedido). CAPI Purchase no pixel do Mapa.
       const dM: any = db.prepare(`INSERT OR IGNORE INTO hotmart_entregue(pedido,email,criado_em) VALUES(?,?,?)`).run(pedido, email, agora());
       if (!dM.changes) return res.json({ ok: true, duplicado: true });
-      _hotmartRegistraVenda(pedido, projRastreio, produtoNome, _valorC);
+      _hotmartRegistraVenda(pedido, projRastreio, produtoNome, _valorBRLc); // [+hotmart-moeda-brl 19/12] grava em transacoes ja em BRL
       await _capiPurchase();
       if (telefone) { const pnM = (nome.split(' ')[0] || '').trim(); const olaM = pnM ? ('Hola ' + pnM + '!') : 'Hola!'; const msgM = olaM + ' Gracias por tu compra del *Mapa de la Palabra* 🙌 Tu material ya esta en camino a tu correo (' + email + '). Si no lo ves, revisa spam/promociones. Cualquier duda, escribeme por aqui. Que Dios te bendiga! 📖'; try { await enviarTexto('teclado' as any, telefone, msgM, 'Teclado-suporte'); } catch { /* */ } }
       return res.json({ ok: true, entregue_mapa: true, email });
@@ -16462,8 +16560,8 @@ app.post('/webhook/hotmart', async (req: any, res: any) => {
     try { if (telefone) db.prepare(`UPDATE fila_envio SET status='cancelado' WHERE para=? AND fluxo_chave='hotmart-recup-es' AND status='pendente'`).run(telefone); } catch { /* best-effort */ }
     const dd: any = db.prepare(`INSERT OR IGNORE INTO hotmart_entregue(pedido,email,criado_em) VALUES(?,?,?)`).run(pedido, email, agora());
     if (!dd.changes) return res.json({ ok: true, duplicado: true });
-    _hotmartRegistraVenda(pedido, projRastreio, produtoNome, _valorC);
-    try { if (projRastreio === 'bajista') await _registrarVendaRealHotmartES(pedido, email, telefone, produtoNome); } catch { /* vendas-reais ES best-effort */ }
+    _hotmartRegistraVenda(pedido, projRastreio, produtoNome, _valorBRLc); // [+hotmart-moeda-brl 19/12] grava em transacoes ja em BRL
+    try { if (projRastreio === 'bajista') await _registrarVendaRealHotmartES(pedido, email, telefone, produtoNome, _valorBRL, _ehBajistaEn); } catch { /* vendas-reais ES best-effort */ } // [+hotmart-moeda-brl 19/12] passa valor REAL em BRL + flag ingles (separa ES/EN no painel)
     // [+hotmart-painel-trafego 15/12 add-only] Encaminha a venda Hotmart APROVADA pro painel de trafego (LogPose/UTMify) -
     // e esse painel que dispara o aviso de venda no Telegram (igual LastLink/gateway). So aprovado com valor>0 e e-mail. Best-effort, nunca quebra a entrega.
     try {
@@ -16482,6 +16580,7 @@ app.post('/webhook/hotmart', async (req: any, res: any) => {
           }
           if (!(_ptValorH > 0)) { const _pcH: any = (d && d.purchase && d.purchase.price) || {}; if (String(_pcH.currency_value || '').toUpperCase() === 'BRL' && Number(_pcH.value) > 0) _ptValorH = Number(_pcH.value); }
         } catch { /* [+hotmart-valor-brl] best-effort */ }
+        if (_valorBRL > 0) _ptValorH = _valorBRL; // [+hotmart-moeda-brl 19/12] painel externo usa o MESMO valor real em R$ dos outros dashboards
         if (_ptUrlH && _ptValorH > 0) {
           // [+bajista-en-painel 17/12 Ezequias] A venda do Baixista Pro INGLES (oferta ycva0msd) sai como PRODUTO
           // PROPRIO no painel ("Baixista Pro Ingles"), separada do espanhol. Mesmo produto Hotmart (8954222), mas
@@ -18750,10 +18849,11 @@ console.log('[+obs-audiencia] rota /obs/audiencia carregada (audiencia ao vivo Y
     };
     const taxaPct = (): number => { const v = Number((CONFIG as any).painelTaxaPct); return isFinite(v) && v > 0 ? v : 15; };
     const impPct = (): number => { const v = Number((CONFIG as any).painelImpostoPct); return isFinite(v) && v >= 0 ? v : 12; };
-    const _pnlTaxaProd = (produto: string): number => { try { if (String(produto || '') === 'Baixista Pró Espanhol') return 0; if (String(produto || '') === 'Baixo') return Number(pubFlag('taxa_lastlink_pct', '10')) || 10; } catch { /* */ } return taxaPct(); }; // [+taxa-por-produto 26/11] Hotmart Bajista ES = 21,5% (IVA+comissao; liquido real) — resto segue taxaPct()
+    const _pnlTaxaProd = (produto: string): number => { try { if (String(produto || '') === 'Baixista Pró Espanhol' || String(produto || '') === 'Baixista Pró Inglês') return 0; if (String(produto || '') === 'Baixo') return Number(pubFlag('taxa_lastlink_pct', '10')) || 10; } catch { /* */ } return taxaPct(); }; // [+bajista-en-vr 19/12] ingles tambem ja e liquido (taxa 0%) // [+taxa-por-produto 26/11] Hotmart Bajista ES = 21,5% (IVA+comissao; liquido real) — resto segue taxaPct()
 
     const _pnlProduto = (nome: string): string => {
       const t = String(nome || '').toLowerCase();
+      if (/ingl[eê]s|\[usa\]/.test(t)) return 'Baixista Pró Inglês'; // [+bajista-en-vr 19/12] ingles (oferta ycva0msd / campanha [USA]) = produto proprio — ANTES de /baix/
       if (/dedilhad/.test(t)) return 'Dedilhados';
       if (/teclad/.test(t)) return 'Teclado';
       if (/baix/.test(t)) return 'Baixo';
@@ -18765,6 +18865,7 @@ console.log('[+obs-audiencia] rota /obs/audiencia carregada (audiencia ao vivo Y
     // [+subprodutos 17/11] rotulo curto do PRODUTO (sub do instrumento) a partir do nome da venda OU da campanha — add-only
     const _pnlLabelProduto = (nome: string): string => {
       const t = String(nome || '').toLowerCase();
+      if (/ingl[eê]s|\[usa\]/.test(t)) return 'Baixista Pró Inglês'; // [+bajista-en-vr 19/12] sub-rotulo ingles
       if (/bajista|palabra|mapa de la|vive la palabra/.test(t)) return 'Baixista Pró Espanhol'; // [+bajista-es-painel 26/11] sub-rotulo ES (inclui nome cru 'Mapa de la Palabra')
       if (/baixista/.test(t)) return 'Baixista Pró';
       if (/tecladista/.test(t)) return 'Tecladista Pró';
